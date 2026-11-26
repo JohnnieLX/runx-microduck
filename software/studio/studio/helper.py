@@ -59,23 +59,24 @@ def flag_present():
 
 
 def available(refresh=False):
-    """小助手在不在、sudoers 放行没（结果缓存：装不装在运行中不会变）。
+    """小助手在不在、sudoers 放行没。
     用 `sudo -n microduck-helper bus-nope` 探：能调就返回 2（动词不认识，说明文件在、sudoers 放行）；
-    返回别的 = 没装 / 没放行 / 不在 Linux。refresh=True 时重新探一次（配网每次连接都要看）。"""
+    返回别的 = 没装 / 没放行 / 不在 Linux。只缓存「在」：小助手和 sudoers 都可能在 Studio
+    跑着的时候才装好 / 放行，探到的「不在」一直信会把接管总线永远卡住（进舵机页停不掉主程序）。
+    refresh=True 时连「在」也重新探（配网每次连接都要看）。"""
     global _avail
     if refresh:
         _avail = None
-    if _avail is not None:
-        return _avail
+    if _avail:
+        return True
     if not sys.platform.startswith("linux") or not os.path.exists(HELPER):
-        _avail = False
         return False
     try:
-        r = subprocess.run(["sudo", "-n", HELPER, "bus-nope"], capture_output=True, text=True, timeout=5)
-        _avail = r.returncode == 2
+        ok = subprocess.run(["sudo", "-n", HELPER, "bus-nope"], capture_output=True, text=True, timeout=5).returncode == 2
     except (OSError, subprocess.TimeoutExpired):
-        _avail = False
-    return _avail
+        ok = False
+    _avail = True if ok else None
+    return ok
 
 
 def _call(verb, payload, timeout, on_line=None):

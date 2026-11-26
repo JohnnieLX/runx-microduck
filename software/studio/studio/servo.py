@@ -44,6 +44,9 @@ GROUP = {**{i: "R" for i in (10, 11, 12, 13, 14)}, **{i: "L" for i in (20, 21, 2
          **{i: "H" for i in (30, 31, 32, 33, 34)}}
 # HD-1910 读数变大的方向跟模型（XL330）相反，servo-web 2026-09-20 实机逐颗核对过：15 颗全是 −1
 DEFAULT_DIRECTIONS = {i: -1 for i in IDS}
+# 装配阶段的预分配号段：台架插一颗发一个，装完在舵机页按关节改成标准号。
+# 200 是总线上的 IMU，所以到 199 为止。
+PREASSIGN_LO, PREASSIGN_HI = 101, 199
 POLL_HZ = 50
 TORQUE_EVERY_S = 1.0          # 扭矩开关单独读，一秒一次
 STATIC_REGS = {13: "temp_limit", 21: "p", 22: "d", 33: "mode", 8: "resp_level", 19: "unload",
@@ -53,6 +56,7 @@ LEAVE_WAIT_S = 3.0            # 离开舵机页：等在路上的舵机操作做
 HANDBACK_WAIT_S = 10.0        # 点「交还主程序」：同上（校准看到 closing 会在下一颗前停）
 # 这几样在跑 = 「活还没干完」：离开舵机页不交还（第三批代码审查 D3a：一键校准跑着时离开，后面几颗被卸力锁打断）
 BUSY_OPS = {"calibrate": "正在校准", "undo": "正在撤销校准", "timing": "正在测总线时序", "scan_all": "正在扫全网",
+            "relabel": "正在重标 ID", "ident_nudge": "正在驱动舵机做识别",
             "scan": "正在扫描", "set_id": "正在改 ID", "reboot": "正在重启舵机", "write_reg": "正在写寄存器"}
 
 
@@ -98,6 +102,8 @@ class ServoSession:
     def __init__(self, log, port=None, sim=False, directions=None, baud=1_000_000, state_dir="."):
         self.log, self.port, self.sim, self.baud, self.state_dir = log, port, sim, baud, state_dir
         self.ops = None                  # servo_ops.ServoOps：总线开着时才有
+        from .servo_ident import IdentWizard     # 局部导入：servo_ident 反着要用本模块的 IDS
+        self.ident = IdentWizard(self, state_dir)   # 一键校准 ID：映射表不依赖总线，先建出来
         self.directions = {**DEFAULT_DIRECTIONS, **(directions or {})}    # 键是 int：dict(..., **d) 会因为键不是字符串而崩（10-19 二号鸭存过方向后 Studio 起不来）
         self.bus = None
         self.state = "closed"            # closed / opening / open / error
@@ -107,6 +113,7 @@ class ServoSession:
         self.last_relax = None           # {"ok", "ms", "bad", "at"}
         self.static = {}                 # id -> {temp_limit, p, d, mode, ...}
         self.rows = {}                   # id -> 最新一次读到的状态
+        self.extra = []                  # 扫到的预分配号（101–199），不进 15 行表，单独一块
         self.torque = {}                 # id -> 0/1/None
         self.torque_at = None
         self.hz = 0.0
@@ -166,12 +173,14 @@ class ServoSession:
                 if active is None:
                     raise RuntimeError("查不了主程序在不在（systemctl 出错）：为了不跟它抢串口，先不开")
                 if active:
-                    raise RuntimeError("主程序 robotd 还在用舵机总线。先停主程序（下一步做成网页上一键接管）")
+                    raise RuntimeError("主程序 robotd 还在用舵机总线，Studio 也停不了它（小助手没装或 sudo 没放行）。"
+                                       "先手动 sudo systemctl stop robotd，或按设置页把「小助手」装好再回来接管")
                 self.bus = feetech.FeetechBus(self.port, self.baud)
                 where = f"{self.port} @ {self.baud}"
             self.log.info(f"打开舵机总线：{where}", cat="总线", raw=f"by={by}")
             found = [i for i in IDS if self.bus.ping(i) is not None]
             missing = [i for i in IDS if i not in found]
+            self._scan_preassigned()
             self._read_static(found)
             self._record_baseline(found)
             self._read_torque()
@@ -179,6 +188,7 @@ class ServoSession:
             self.state, self.opened_at, self.latched = "open", time.monotonic(), False
             from .servo_ops import ServoOps
             self.ops = ServoOps(self, self.state_dir)
+            self.ident.reset()
             self.ops.read_phase()
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="servo-poll", daemon=True)
@@ -196,17 +206,48 @@ class ServoSession:
             self._close_bus()
             return False, self.error
 
+    @property
+    def all_ids(self):
+        """要卸力、要轮询、要算「还在保持几颗」的全部 ID：15 个标准号 + 扫到的预分配号。"""
+        return list(IDS) + [i for i in self.extra if i not in IDS]
+
+    def _scan_preassigned(self):
+        """一次 sync_read 扫 101–199，找出还在预分配状态的舵机。
+
+        扫完把没应答的号从 per_id 统计里删掉，免得丢帧率被 99 个空号拉花。"""
+        if self.bus is None:
+            return []
+        ids = list(range(PREASSIGN_LO, PREASSIGN_HI + 1))
+        try:
+            raw = self.bus.sync_read(ids, 56, 15)
+        except Exception as e:                                # noqa: BLE001
+            self.log.warn("扫预分配号段出错", cat="总线", raw=f"{type(e).__name__}: {e}")
+            self.extra = []
+            return []
+        self.extra = [k for k, v in raw.items() if v]
+        for k in list(self.bus.per_id):
+            if k in ids and k not in self.extra:
+                del self.bus.per_id[k]
+        if self.extra:
+            self.log.info(f"扫到 {len(self.extra)} 颗预分配号：{sorted(self.extra)}", cat="总线",
+                          hint="装完在舵机页「装配后重标」把它们改成标准关节号")
+        return self.extra
+
+    def rescan_preassigned(self):
+        self._scan_preassigned()
+        return list(self.extra)
+
     def holding(self):
         """现在有几颗上着力（扭矩回读是 1，1 秒一读的缓存：只给页面显示用；交还 / 离开的判断用 read_torque_now）。总线没开是 0。"""
         if self.state != "open":
             return 0
-        return sum(1 for i in IDS if self.torque.get(i) == 1)
+        return sum(1 for i in self.all_ids if self.torque.get(i) == 1)
 
     def unknown(self):
         """扭矩读不到的有几颗（没应答）：它们可能也在保持。总线没开是 0。"""
         if self.state != "open":
             return 0
-        return sum(1 for i in IDS if self.torque.get(i) not in (0, 1))
+        return sum(1 for i in self.all_ids if self.torque.get(i) not in (0, 1))
 
     @property
     def halted(self):
@@ -348,6 +389,13 @@ class ServoSession:
             with self._cv:
                 self.closing = False
 
+    def drop_extra(self, sid):
+        """这颗已经从预分配号改走了：从 extra 里摘掉。"""
+        try:
+            self.extra = [x for x in self.extra if x != int(sid)]
+        except (TypeError, ValueError):
+            pass
+
     def close(self):
         """关总线（阻塞）。只关串口，不改舵机状态（Studio 退出、发现 robotd 被手动起来时也走这里：不卸力、不写）。
         交还主程序（先卸力回读再关）走 hand_back_bus / leave。"""
@@ -359,10 +407,12 @@ class ServoSession:
             self._thread.join(timeout=1.0)
         self._close_bus()
         self.ops = None
+        self.ident.reset()
         if self.state != "closed":
             self.log.info("关掉舵机总线", cat="总线", dedup=False)
         self.state = "closed"
         self.rows, self.torque = {}, {}
+        self.extra = []
         self.restored = False
 
     def _close_bus(self):
@@ -514,7 +564,7 @@ class ServoSession:
             self._read_static([i for i in ids if i in IDS])
 
     def _read_torque(self):
-        got = self.bus.sync_read(IDS, 40, 1)
+        got = self.bus.sync_read(self.all_ids, 40, 1)
         self.torque = {sid: (v[1][0] if v else None) for sid, v in got.items()}
         self.torque_at = time.monotonic()
         return got
@@ -530,7 +580,7 @@ class ServoSession:
                 self._stop.wait(0.02)
                 continue
             try:
-                states = self.bus.states(IDS)
+                states = self.bus.states(self.all_ids)
                 now = time.monotonic()
                 for sid, s in states.items():
                     if s is not None:
@@ -579,7 +629,7 @@ class ServoSession:
         t0 = time.monotonic()
         bad = list(IDS)
         try:
-            self.bus.sync_write(40, 1, [(sid, b"\x00") for sid in IDS])
+            self.bus.sync_write(40, 1, [(sid, b"\x00") for sid in self.all_ids])
             for _ in range(3):
                 got = self._read_torque()
                 bad = [sid for sid, v in got.items() if v is None or v[1][0] != 0]
@@ -648,6 +698,14 @@ class ServoSession:
             "all_off": all_off, "latched": self.latched, "relaxing": self.relaxing, "closing": self.closing,
             "last_relax": None if not self.last_relax else {k: v for k, v in self.last_relax.items() if k != "at"},
             "rows": rows,
+            "ident": self.ident.snapshot() if self.ident is not None else None,
+            "preassigned": [{
+                "id": i, "raw": (self.rows.get(i) or {}).get("pos"),
+                "volt": (self.rows.get(i) or {}).get("volt"),
+                "temp": (self.rows.get(i) or {}).get("temp"),
+                "torque": self.torque.get(i),
+                "fresh": bool((self.rows.get(i) or {}).get("at")),
+            } for i in self.extra],
             # 页头「软硬：P5 · D0 · 限力 1000（跟主程序一样）」；顺手给每行补运行中的 P/D/限力（servo_ops.gains_view）
             "gains": ops.gains_view(rows) if (ops := self.ops) is not None else None,
         }

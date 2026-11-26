@@ -4,17 +4,27 @@ Neither configuration nor mediad's hello proves that a camera is present. The
 browser verifies video separately. Neither read uses a robotd control connection.
 """
 import asyncio
+import base64
 import json
 from pathlib import Path
+import struct
 import time
 import tomllib
+import zlib
 
-from .rpc import encode, parse_addr
+from .rpc import (RpcError, Timeout as RpcTimeout, Unreachable, encode, open_conn,
+                  parse_addr, read_message)
 
 TOF_TIMEOUT_S = 1.0
 TOF_LINE_LIMIT = 64 * 1024
 CAMERA_TIMEOUT_S = 0.8
 CAMERA_LINE_LIMIT = 64 * 1024
+MAX_MEDIA_LINE = 1024 * 1024
+MAX_MEDIA_SIDE = 1920
+MAX_MEDIA_PIXELS = 1920 * 1080
+MAX_MEDIA_PAYLOAD = MAX_MEDIA_PIXELS * 2
+MAX_MEDIA_PNG = 768 * 1024
+DEFAULT_CAMERA_ADDR = "unix:/run/mediad/media.sock"
 
 
 def _view(state, connected=False, sensor=None, reason=None, hz=None):
@@ -95,6 +105,127 @@ async def _message(reader, service="ToF", line_limit=TOF_LINE_LIMIT):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         raise ValueError(f"{service} 服务返回的消息格式不正确")
     return message
+
+
+def _convert_uyvy(payload, width, height, rotate):
+    """Convert, orient and nearest-neighbor scale directly into bounded RGB output."""
+    rotated_width, rotated_height = ((height, width) if rotate in (90, 270) else (width, height))
+    scale = min(1.0, 640 / rotated_width, 480 / rotated_height)
+    out_width = min(640, max(1, int(rotated_width * scale)))
+    out_height = min(480, max(1, int(rotated_height * scale)))
+    rgb = bytearray(out_width * out_height * 3)
+    offset = 0
+    for y in range(out_height):
+        rotated_y = y * rotated_height // out_height
+        for x in range(out_width):
+            rotated_x = x * rotated_width // out_width
+            if rotate == 90:
+                source_x, source_y = rotated_y, height - 1 - rotated_x
+            elif rotate == 180:
+                source_x, source_y = width - 1 - rotated_x, height - 1 - rotated_y
+            elif rotate == 270:
+                source_x, source_y = width - 1 - rotated_y, rotated_x
+            else:
+                source_x, source_y = rotated_x, rotated_y
+            pair = (source_y * width + (source_x & ~1)) * 2
+            y_value = payload[pair + 1 + 2 * (source_x & 1)] - 16
+            u_value = payload[pair] - 128
+            v_value = payload[pair + 2] - 128
+            rgb[offset] = min(255, max(0, (298 * y_value + 409 * v_value + 128) >> 8))
+            rgb[offset + 1] = min(255, max(0, (298 * y_value - 100 * u_value
+                                               - 208 * v_value + 128) >> 8))
+            rgb[offset + 2] = min(255, max(0, (298 * y_value + 516 * u_value + 128) >> 8))
+            offset += 3
+    return rgb, out_width, out_height
+
+
+def _png_chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def _encode_png(rgb, width, height):
+    stride = width * 3
+    scanlines = bytearray((stride + 1) * height)
+    for y in range(height):
+        start = y * (stride + 1)
+        scanlines[start + 1:start + 1 + stride] = rgb[y * stride:(y + 1) * stride]
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", header)
+           + _png_chunk(b"IDAT", zlib.compress(bytes(scanlines), 6)) + _png_chunk(b"IEND", b""))
+    if len(png) > MAX_MEDIA_PNG:
+        raise ValueError("media.frame PNG exceeds the image limit")
+    return base64.b64encode(png).decode("ascii")
+
+
+class MediaFrameClient:
+    """Fetch one raw UYVY frame and return a bounded PNG, without video history."""
+
+    def __init__(self, addr=DEFAULT_CAMERA_ADDR, timeout=5.0, clock=None):
+        # 板端 mediad 实测交付一帧需 1.6–2.9 秒，0.8 秒默认值会几乎必然超时。
+        self.addr = addr
+        self.timeout = timeout
+        self.clock = clock or time.time
+
+    async def frame(self):
+        writer = None
+        try:
+            async with asyncio.timeout(self.timeout):
+                reader, writer = await open_conn(self.addr)
+                writer.write(encode(1, "media.frame", {}))
+                await writer.drain()
+                message = await read_message(reader, self.timeout)
+                if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+                        or type(message.get("id")) is not int or message["id"] != 1
+                        or "method" in message):
+                    raise ValueError("invalid media.frame response")
+                if "error" in message:
+                    error = message["error"] if isinstance(message["error"], dict) else {}
+                    raise RpcError("media.frame", error.get("code"), error.get("message", ""),
+                                   error.get("data"))
+                result = message.get("result")
+                if not isinstance(result, dict) or result.get("format") != "UYVY":
+                    raise ValueError("invalid media.frame response")
+                width, height = result["width"], result["height"]
+                rotate, payload_size = result["rotate"], result["bytes"]
+                captured_us = result["captured_at_unix_us"]
+                sequence = result.get("sequence")
+                integer_values = (width, height, rotate, payload_size, captured_us)
+                if any(type(value) is not int for value in integer_values):
+                    raise ValueError("invalid media.frame response")
+                if (not 0 < width <= MAX_MEDIA_SIDE or not 0 < height <= MAX_MEDIA_SIDE
+                        or width % 2 or width * height > MAX_MEDIA_PIXELS
+                        or rotate not in (0, 90, 180, 270) or captured_us < 0
+                        or payload_size != width * height * 2 or payload_size > MAX_MEDIA_PAYLOAD
+                        or (sequence is not None and (type(sequence) is not int or sequence < 0))):
+                    raise ValueError("invalid media.frame response")
+                payload = await reader.readexactly(payload_size)
+            rgb, out_width, out_height = _convert_uyvy(payload, width, height, rotate)
+            encoded = _encode_png(rgb, out_width, out_height)
+            if len(encoded) > MAX_MEDIA_LINE:
+                raise ValueError("media.frame base64 exceeds the image limit")
+            captured_ms = captured_us // 1000
+            now_ms = int(self.clock() * 1000)
+            if captured_ms > now_ms:
+                raise ValueError("media.frame timestamp is in the future")
+            return {"width": out_width, "height": out_height, "rotate": 0,
+                    "sequence": sequence, "captured_at_ms": captured_ms,
+                    "age_ms": now_ms - captured_ms, "mime": "image/png", "data_base64": encoded}
+        except TimeoutError:
+            raise RpcTimeout(f"media.frame {self.timeout:g} 秒没回话") from None
+        except asyncio.IncompleteReadError as error:
+            raise Unreachable("media.frame 二进制帧被截断") from error
+        except (ConnectionError, OSError) as error:
+            raise Unreachable(f"media.frame 连接断了：{type(error).__name__}") from error
+        except (KeyError, TypeError) as error:
+            raise ValueError("invalid media.frame response") from error
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), 0.1)
+                except (TimeoutError, ConnectionError, OSError):
+                    writer.transport.abort()
 
 
 class Sensors:

@@ -8,6 +8,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "deps")]
 
+from studio.bus.sim_bus import SimServo  # noqa: E402
 from studio.log import Log  # noqa: E402
 from studio.servo import ServoSession  # noqa: E402
 from studio.servo_ops import Refused  # noqa: E402
@@ -31,6 +32,44 @@ class ServoOpsTest(unittest.TestCase):
 
     def sim(self, i):
         return self.s.sim_serial.servos[i]
+
+    def _add_preassigned(self, sid=101, pos=2048):
+        """往模拟总线上塞一颗预分配号的舵机（台架发号后的样子）。"""
+        self.s.sim_serial.servos[sid] = SimServo(sid, pos)
+        return self.s.rescan_preassigned()
+
+    def test_scan_finds_preassigned_ids(self):
+        self.assertEqual(self.s.extra, [])
+        ids = self._add_preassigned(101)
+        self.assertIn(101, ids)
+        self.assertIn(101, self.s.all_ids)
+        self.assertNotIn(101, [r["id"] for r in self.s.snapshot()["rows"]])   # 不混进 15 行表
+        self.assertEqual(self.s.snapshot()["preassigned"][0]["id"], 101)
+
+    def test_relabel_preassigned_to_joint(self):
+        self._add_preassigned(101)
+        del self.s.sim_serial.servos[20]          # 假装 20 这个位置还空着
+        r = self.o.handle({"op": "relabel", "src": 101, "dst": 20})
+        self.assertEqual((r["src"], r["dst"], r["ok"]), (101, 20, True))
+        self.assertEqual(self.sim(101).id, 20)    # 舵机 0x05 真的变成 20
+        self.assertNotIn(101, self.s.extra)       # 从预分配表里摘掉
+
+    def test_relabel_refuses_non_preassigned_source(self):
+        with self.assertRaises(Refused) as e:
+            self.o.handle({"op": "relabel", "src": 20, "dst": 21})
+        self.assertIn("预分配号段", str(e.exception))
+
+    def test_relabel_refuses_non_standard_target(self):
+        self._add_preassigned(101)
+        with self.assertRaises(Refused) as e:
+            self.o.handle({"op": "relabel", "src": 101, "dst": 99})
+        self.assertIn("标准关节号", str(e.exception))
+
+    def test_relabel_refuses_occupied_target(self):
+        self._add_preassigned(101)                # 21 本来就在（模拟器 15 颗都在）
+        with self.assertRaises(Refused) as e:
+            self.o.handle({"op": "relabel", "src": 101, "dst": 21})
+        self.assertIn("已经有舵机", str(e.exception))
 
     def test_torque_on_aligns_goal_first(self):
         r = self.o.handle({"op": "torque", "on": 1, "ids": [22]})

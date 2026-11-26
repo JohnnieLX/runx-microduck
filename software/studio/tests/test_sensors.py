@@ -1,12 +1,17 @@
-"""Camera configuration and bounded, read-only snapshots from a local fake tofd."""
+"""Camera configuration and bounded, read-only snapshots from local fake services."""
 import asyncio
+import base64
 import importlib
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
+import zlib
+
+from studio.rpc import RpcError, Timeout as RpcTimeout, Unreachable
 
 
 def frame(**overrides):
@@ -14,6 +19,32 @@ def frame(**overrides):
               "distance_mm": [1200] * 64, "status": [5] * 64}
     result.update(overrides)
     return result
+
+
+def decode_png(encoded):
+    data = base64.b64decode(encoded, validate=True)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise AssertionError("not a PNG")
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(
+        ">IIBBBBB", data[16:29])
+    if (depth, color, compression, filtering, interlace) != (8, 2, 0, 0, 0):
+        raise AssertionError("unexpected PNG encoding")
+    chunks, position = [], 8
+    while position < len(data):
+        size = struct.unpack(">I", data[position:position + 4])[0]
+        kind = data[position + 4:position + 8]
+        if kind == b"IDAT":
+            chunks.append(data[position + 8:position + 8 + size])
+        position += size + 12
+    raw = zlib.decompress(b"".join(chunks))
+    rows, stride = [], width * 3
+    for y in range(height):
+        start = y * (stride + 1)
+        if raw[start] != 0:
+            raise AssertionError("expected unfiltered PNG rows")
+        row = raw[start + 1:start + 1 + stride]
+        rows.append([tuple(row[x:x + 3]) for x in range(0, stride, 3)])
+    return width, height, rows
 
 
 class FakeTofd:
@@ -83,15 +114,22 @@ class FakeTofd:
 
 
 class FakeMediad:
-    """Local hello endpoint; record every request through client EOF."""
+    """Local hello/frame endpoint with a JSON header and binary UYVY payload."""
 
     def __init__(self):
         self.response = {"jsonrpc": "2.0", "id": 1,
                          "result": {"api_version": 40, "daemon_version": "0.1.0", "revision": None}}
+        self.frame_result = {"width": 2, "height": 1, "format": "UYVY", "bytes": 4,
+                             "rotate": 0, "captured_at_unix_us": 1000000000}
+        self.frame_payload = b"\x80\x10\x80\xeb"  # black, white
         self.raw = None
+        self.frame_raw = None
+        self.frame_delay = 0.0
+        self.close_after_frame = False
         self.requests = []
         self.connections = 0
         self.requested = asyncio.Event()
+        self.sent = asyncio.Event()
         self.closed = asyncio.Event()
         self.release = asyncio.Event()
         self.release.set()
@@ -106,18 +144,34 @@ class FakeMediad:
         self.tasks.add(task)
         self.connections += 1
         try:
-            self.requests.append(json.loads(await reader.readline()))
+            request = json.loads(await reader.readline())
+            self.requests.append(request)
             self.requested.set()
             await self.release.wait()
-            raw = self.raw if self.raw is not None else (json.dumps(self.response) + "\n").encode()
+            is_frame = request["method"] == "media.frame"
+            if is_frame and self.frame_delay:
+                await asyncio.sleep(self.frame_delay)
+            if is_frame:
+                response = {"jsonrpc": "2.0", "id": request["id"], "result": self.frame_result}
+                raw = self.frame_raw
+                if raw is None:
+                    raw = (json.dumps(response) + "\n").encode() + self.frame_payload
+            else:
+                raw = self.raw
+                response = self.response
+                if raw is None:
+                    raw = (json.dumps(response) + "\n").encode()
             writer.write(raw)
             await writer.drain()
-            while line := await reader.readline():
-                self.requests.append(json.loads(line))
-            self.closed.set()
+            if is_frame:
+                self.sent.set()
+                if self.close_after_frame:
+                    return
+            await reader.read()
         except (ConnectionError, OSError):
             pass
         finally:
+            self.closed.set()
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(), 0.2)
@@ -162,6 +216,13 @@ class SensorsTest(unittest.IsolatedAsyncioTestCase):
         addr = await fake.start()
         self.servers.append(fake)
         return fake, self.sensors(camera_addr=addr)
+
+    def media(self, sensors, **kwargs):
+        module = importlib.import_module("studio.sensors")
+        client = getattr(module, "MediaFrameClient", None)
+        self.assertIsNotNone(client, "MediaFrameClient must exist")
+        kwargs.setdefault("clock", lambda: 1000.120)
+        return client(sensors.camera_addr, **kwargs)
 
     async def test_camera_unavailable_unix_support_is_unknown(self):
         with mock.patch.object(asyncio, "open_unix_connection", None, create=True):
@@ -362,6 +423,114 @@ class SensorsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["source"], "unknown")
                 self.assertTrue(result["error"])
                 self.assertEqual(self.config.read_bytes(), before)
+
+    async def test_media_frame_reads_combined_header_and_uyvy_payload(self):
+        fake, sensors = await self.fake_camera()
+        self.assertEqual((await sensors.camera())["service_state"], "online")
+        result = await self.media(sensors).frame()
+        self.assertEqual((result["width"], result["height"], result["rotate"]), (2, 1, 0))
+        self.assertIsNone(result["sequence"])
+        self.assertEqual(result["captured_at_ms"], 1000000)
+        self.assertEqual(result["age_ms"], 120)
+        self.assertEqual(result["mime"], "image/png")
+        self.assertEqual(decode_png(result["data_base64"]),
+                         (2, 1, [[(0, 0, 0), (255, 255, 255)]]))
+        self.assertEqual((await sensors.camera())["service_state"], "online")
+        self.assertEqual([request["method"] for request in fake.requests],
+                         ["hello", "media.frame", "hello"])
+        self.assertEqual(fake.requests[1]["params"], {})
+
+    async def test_media_frame_applies_rotation_and_reports_old_frame_age(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_result.update(rotate=270, captured_at_unix_us=900000000)
+        result = await self.media(sensors).frame()
+        self.assertEqual((result["width"], result["height"], result["rotate"]), (1, 2, 0))
+        self.assertEqual(decode_png(result["data_base64"]),
+                         (1, 2, [[(255, 255, 255)], [(0, 0, 0)]]))
+        self.assertEqual(result["age_ms"], 100120)
+
+    async def test_media_frame_scales_real_camera_geometry_to_png_limit(self):
+        fake, sensors = await self.fake_camera()
+        payload = b"\x80\x10\x80\x10" * (1280 * 720 // 2)
+        fake.frame_payload = payload
+        fake.frame_result.update(width=1280, height=720, bytes=len(payload), rotate=90)
+        result = await self.media(sensors).frame()
+        self.assertEqual((result["width"], result["height"], result["rotate"]), (270, 480, 0))
+        self.assertLessEqual(len(base64.b64decode(result["data_base64"])), 768 * 1024)
+        width, height, rows = decode_png(result["data_base64"])
+        self.assertEqual((width, height, len(rows), len(rows[0])), (270, 480, 480, 270))
+        self.assertTrue(all(pixel == (0, 0, 0) for pixel in rows[0]))
+
+    async def test_media_frame_payload_may_contain_newline_bytes(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_payload = b"\x80\n\x80\x20"
+        result = await self.media(sensors).frame()
+        self.assertEqual(decode_png(result["data_base64"])[0:2], (2, 1))
+
+    async def test_media_frame_busy_is_an_rpc_error_without_retry(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_raw = (json.dumps({"jsonrpc": "2.0", "id": 1,
+            "error": {"code": 1, "message": "busy"}}) + "\n").encode()
+        with self.assertRaises(RpcError) as caught:
+            await self.media(sensors).frame()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(len(fake.requests), 1)
+        fake.frame_raw = None
+        self.assertIsNone((await self.media(sensors).frame())["sequence"])
+        self.assertEqual(len(fake.requests), 2)
+
+    async def test_media_frame_rejects_oversized_response(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_raw = b"x" * (1024 * 1024 + 1) + b"\n"
+        with self.assertRaises(Unreachable):
+            await self.media(sensors).frame()
+
+    async def test_media_frame_rejects_invalid_header_and_geometry(self):
+        bad_fields = [
+            {"format": "NV12"}, {"format": "uyvy"}, {"width": 0}, {"width": 1921},
+            {"width": True}, {"width": 3}, {"height": 0}, {"height": 1081},
+            {"height": True}, {"rotate": 45}, {"rotate": True}, {"sequence": -1},
+            {"sequence": True}, {"captured_at_unix_us": -1}, {"captured_at_unix_us": True},
+            {"captured_at_unix_us": 1.5}, {"captured_at_unix_us": 1000121000},
+            {"bytes": 0}, {"bytes": True}, {"bytes": 5}, {"bytes": 1920 * 1080 * 2 + 2},
+        ]
+        for fields in bad_fields:
+            with self.subTest(fields=fields):
+                fake, sensors = await self.fake_camera()
+                fake.frame_result.update(fields)
+                with self.assertRaises(ValueError):
+                    await self.media(sensors).frame()
+
+    async def test_media_frame_rejects_truncated_binary_payload(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_payload = b"\x80\x10"
+        fake.close_after_frame = True
+        with self.assertRaises(Unreachable):
+            await self.media(sensors).frame()
+
+    async def test_media_frame_default_timeout_covers_real_capture_latency(self):
+        # 板上实测 mediad 交付一帧需 1.6–2.9 秒，默认超时必须覆盖该量级。
+        fake, sensors = await self.fake_camera()
+        fake.frame_delay = 1.0
+        result = await self.media(sensors).frame()
+        self.assertEqual(result["mime"], "image/png")
+
+    async def test_media_frame_payload_timeout_closes_connection(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_payload = b""
+        with self.assertRaises(RpcTimeout):
+            await self.media(sensors, timeout=0.02).frame()
+        await asyncio.wait_for(fake.closed.wait(), 0.3)
+
+    async def test_media_frame_cancellation_closes_connection(self):
+        fake, sensors = await self.fake_camera()
+        fake.frame_payload = b""
+        task = asyncio.create_task(self.media(sensors, timeout=5).frame())
+        await asyncio.wait_for(fake.sent.wait(), 0.3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(fake.closed.wait(), 0.3)
 
     async def test_tof_interprets_sensor_status_and_closes_its_own_connection(self):
         distances = [1200, 600, 0, -5, 900, 0] + [0] * 58

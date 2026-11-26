@@ -13,6 +13,7 @@ import { drawServoLabels } from './labels.js';
 import { TwoStep } from './confirm.js';
 import { Stepper } from './stepper.js';
 import { servoReplyStatus } from './startup-status.js';
+import { IdentPanel } from './servo-ident.js';
 
 // 官方参考姿势：microduck_rl scene.xml 的关键帧（servo-web 同一份），弧度、模型约定，按 JOINT_NAMES 顺序。
 const POSES = {
@@ -38,6 +39,7 @@ const REGS = [[41, '加速度', 1, 'SRAM'], [46, '运行速度', 2, 'SRAM'], [48
 const fmt = (v, d = 0) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '—');
 const sign = (v, d = 1) => (typeof v === 'number' ? `${v > 0 ? '+' : ''}${v.toFixed(d)}` : '—');
 let calibHandler = null;      // ServoPage 设置：各处的「中位校准」都走同一个预览对话框
+let identPickHandler = null;  // 一键校准 ID：轮到"点部位"时，3D 的点选先交给它
 
 // ---------------- 3D ----------------
 
@@ -50,7 +52,10 @@ function ServoStage({ sv, pose, setPose, selected, onSelect }) {
     const d = new Duck3D(canvasRef.current, { view: 'front', centerX: 0.5, centerY: 0.52, fill: 0.82 });
     duckRef.current = d;
     d.onUserMove = () => setMoved(true);
-    d.onPick = (name) => ID_OF[name] && onSelect(ID_OF[name]);
+    d.onPick = (name) => {
+      if (identPickHandler) { identPickHandler(name); return; }   // 校准流程里点鸭子 = 标注部位
+      ID_OF[name] && onSelect(ID_OF[name]);
+    };
     d.load('model/').then(() => setReady(true)).catch(() => {});
     return () => d.dispose();
   }, []);
@@ -254,6 +259,51 @@ function Toolbar({ open, op, link, motion, setMotion, idle, setIdle, follow, set
     <label class="sv-inline"><input type="checkbox" checked=${follow} onChange=${(e) => setFollow(e.target.checked)} /> 跟随拖动</label>
     ${main}
   </div>`;
+}
+
+
+// ---------------- 装配后重标（台架预分配的 101–199） ----------------
+// 台架上装的时候不知道（也不关心）这颗最终装哪个关节，先发一个 1xx 保证总线上唯一；
+// 装完在这里按关节改回 10–14 / 20–24 / 30–34。改的是舵机里的 ID，零位偏移不动。
+function PreassignPanel({ open, sv, op }) {
+  const list = (sv && sv.preassigned) || [];
+  const [pick, setPick] = useState({});
+  const [busy, setBusy] = useState(null);
+  if (!list.length) return null;
+  const online = new Set((sv.rows || []).filter((r) => r.fresh).map((r) => r.id));
+
+  const run = async (src) => {
+    const dst = pick[src];
+    if (!dst) return;
+    if (online.has(+dst)) { window.alert(`ID ${dst} 已经有舵机在应答，先把原来那颗挪走`); return; }
+    if (!window.confirm(`把预分配号 ${src} 改成 ${dst}（${NAME_OF[dst]}）？\n\n` +
+      `改的是舵机里的 ID，零位偏移不动；改完主程序只认 ${dst}。`)) return;
+    setBusy(src);
+    const r = await op({ op: 'relabel', src, dst: +dst }, 20000);
+    setBusy(null);
+    if (r.ok) setPick((p) => { const q = { ...p }; delete q[src]; return q; });
+  };
+
+  return html`<section class="board sv-card sv-pre">
+    <div class="sv-form">
+      <span class="sv-label">装配后重标</span>
+      <div class="sv-ctrl"><span class="sv-small">
+        这些是台架预分配号（101–199）。按实物装的位置选关节，改成标准号；改完它们就从这里消失、进上面的 15 行表。
+      </span></div>
+      ${list.map((p) => html`<div class="sv-ctrl" key=${p.id}>
+        <span class="sv-id">${p.id}</span>
+        <span class="sv-small">${fmt(p.volt, 1)} V · 位置 ${fmt(p.raw)}${p.fresh ? '' : ' · 读不到'}</span>
+        <select value=${pick[p.id] ?? ''} disabled=${!open || busy === p.id}
+          onChange=${(e) => setPick((q) => ({ ...q, [p.id]: e.target.value }))}>
+          <option value="">选关节</option>
+          ${GROUPS.map(([g, label]) => html`<optgroup label=${label}>${IDS.filter((i) => GROUP_OF(i) === g).map((i) =>
+            html`<option value=${i} disabled=${online.has(i)}>${i} · ${NAME_OF[i]}${online.has(i) ? '（占用）' : ''}</option>`)}</optgroup>`)}
+        </select>
+        <button class="btn-dark" disabled=${!open || !pick[p.id] || busy === p.id}
+          onClick=${() => run(p.id)}>${busy === p.id ? '改号中…' : '改成这个 ID'}</button>
+      </div>`)}
+    </div>
+  </section>`;
 }
 
 function CalibCard({ open, op, selected, onSelect, rows }) {
@@ -544,6 +594,9 @@ export function ServoPage({ sv, link, leaveGuards }) {
         ${pose === 'zero' ? html`<${Why} />` : null}
       </div>
       <div class="sv-right">
+        <${IdentPanel} sv=${sv} open=${open} op=${op}
+          onArm=${(fn) => { identPickHandler = fn; }} />
+        <${PreassignPanel} open=${open} sv=${sv} op=${op} />
         <${CalibCard} open=${open} op=${op} selected=${selected} onSelect=${onSelect} rows=${sv?.rows} />
         <${ServoList} key=${'list' + syncKey} sv=${sv || { rows: [] }} open=${open} selected=${selected} onSelect=${onSelect} op=${op} follow=${follow} setHint=${setHint} />
       </div>

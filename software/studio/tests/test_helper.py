@@ -195,6 +195,16 @@ class AvailableTest(unittest.TestCase):
         helper._avail = True
         self.assertTrue(helper.available())
 
+    def test_absent_not_cached(self):
+        # 小助手 / sudoers 可能在 Studio 跑着的时候才装好：探到的「不在」不能一直信，
+        # 否则进舵机页永远停不掉主程序（拿不到舵机总线）
+        with mock.patch.object(helper.sys, "platform", "linux"), \
+             mock.patch.object(helper.os.path, "exists", return_value=True), \
+             mock.patch.object(helper.subprocess, "run", side_effect=[_proc("", rc=1), _proc("", rc=2)]) as run:
+            self.assertFalse(helper.available())
+            self.assertTrue(helper.available())
+            self.assertEqual(run.call_count, 2)
+
 
 class FlagPresentTest(unittest.TestCase):
     def test_non_linux_is_false(self):

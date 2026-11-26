@@ -1,4 +1,5 @@
 """Bounded, non-streaming Chat Completions adapter. No retries or redirects."""
+import base64
 import http.client
 import json
 import socket
@@ -11,6 +12,9 @@ from .ai_connections import AiError, base_url
 
 BODY_LIMIT = 65536
 OUTPUT_LIMIT = 4000
+VLM_OUTPUT_LIMIT = 256
+VLM_IMAGE_BASE64_LIMIT = 1024 * 1024
+VLM_IMAGE_BYTES_LIMIT = 768 * 1024
 
 
 class RequestControl:
@@ -77,13 +81,57 @@ def validate_messages(messages):
     return messages
 
 
+def validate_vlm_messages(messages):
+    error = AiError('validation', '多模态输入必须是一条文字和一张受大小限制的 JPEG 或 PNG 图片')
+    if not isinstance(messages, list) or len(messages) != 1:
+        raise error
+    message = messages[0]
+    if (not isinstance(message, dict) or set(message) != {'role', 'content'}
+            or message['role'] != 'user' or not isinstance(message['content'], list)
+            or len(message['content']) != 2):
+        raise error
+    texts = [part for part in message['content']
+             if isinstance(part, dict) and part.get('type') == 'text']
+    images = [part for part in message['content']
+              if isinstance(part, dict) and part.get('type') == 'image_url']
+    if len(texts) != 1 or len(images) != 1:
+        raise error
+    text = texts[0]
+    image = images[0]
+    if (set(text) != {'type', 'text'} or not isinstance(text['text'], str)
+            or not text['text'].strip() or len(text['text']) > 2000 or '\x00' in text['text']
+            or set(image) != {'type', 'image_url'} or not isinstance(image['image_url'], dict)
+            or set(image['image_url']) != {'url'}):
+        raise error
+    url = image['image_url']['url']
+    prefix = next((candidate for candidate in ('data:image/jpeg;base64,', 'data:image/png;base64,')
+                   if isinstance(url, str) and url.startswith(candidate)), None)
+    if prefix is None:
+        raise error
+    encoded = url[len(prefix):]
+    if not encoded or len(encoded) > VLM_IMAGE_BASE64_LIMIT:
+        raise error
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        raise error from None
+    if not decoded or len(decoded) > VLM_IMAGE_BYTES_LIMIT:
+        raise error
+    return messages
+
+
 class CompatibleClient:
+    output_limit = OUTPUT_LIMIT
+
     def __init__(self, timeout=15):
         self.timeout = timeout
         self._gate = threading.BoundedSemaphore(2)
 
+    def validate(self, messages):
+        return validate_messages(messages)
+
     def complete(self, config, messages, *, max_tokens=512, cancel=None):
-        validate_messages(messages)
+        self.validate(messages)
         if not self._gate.acquire(blocking=False):
             raise AiError('busy', 'AI 请求正在进行，请稍后重试', 429)
         connection = response = watchdog = None
@@ -141,7 +189,7 @@ class CompatibleClient:
                     raise ValueError()
             except (ValueError, TypeError, KeyError, IndexError, RecursionError):
                 raise AiError('malformed','提供商未返回有效文字回复',502) from None
-            if len(result) > OUTPUT_LIMIT:
+            if len(result) > self.output_limit:
                 raise AiError('oversize','提供商回复文字过长',502)
             control.check()
             key = config.get('api_key')
@@ -171,3 +219,12 @@ class CompatibleClient:
                     connection.close()
             finally:
                 self._gate.release()
+
+
+class VlmClient(CompatibleClient):
+    """Independent single-image VLM configuration and bounded response policy."""
+
+    output_limit = VLM_OUTPUT_LIMIT
+
+    def validate(self, messages):
+        return validate_vlm_messages(messages)

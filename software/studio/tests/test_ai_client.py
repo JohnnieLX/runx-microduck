@@ -1,5 +1,6 @@
 import json
 import asyncio
+import base64
 import http.client
 import socket
 import ssl
@@ -10,6 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+import studio.ai_client as ai_client
 from studio.ai_client import CompatibleClient, validate_messages
 from studio.ai_connections import AiError
 from studio.ai_service import AiService
@@ -63,6 +65,18 @@ class ClientTests(unittest.TestCase):
         self.config = {'base_url':f'http://127.0.0.1:{self.server.server_port}/v1',
             'model':'manual-model', 'api_key':'secret-123', 'auth_mode':'bearer'}
         self.client = CompatibleClient()
+
+    def vlm(self, timeout=15):
+        client = getattr(ai_client, "VlmClient", None)
+        self.assertIsNotNone(client, "VlmClient must exist")
+        return client(timeout=timeout)
+
+    def vision_messages(self, mime="image/jpeg", payload=b"\xff\xd8\xff\xd9"):
+        encoded = base64.b64encode(payload).decode()
+        return [{"role": "user", "content": [
+            {"type": "text", "text": "Choose one safe shadow action."},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+        ]}]
 
     def test_true_model_request_uses_saved_model_and_auth_and_redacts_reply(self):
         reply = self.client.complete(self.config,[{'role':'user','content':'你好'}])
@@ -194,6 +208,90 @@ class ClientTests(unittest.TestCase):
             self.assertLess(time.monotonic()-started,.35)
         with tempfile.TemporaryDirectory() as state_dir:
             asyncio.run(scenario(state_dir))
+
+    def test_vlm_multimodal_request_uses_independent_config_and_preserves_parts(self):
+        self.server.reply = (200, json.dumps({'choices':[{'message':{'content':'{"choice":"forward_short"}'}}]}).encode())
+        config = {**self.config, 'model':'vision-model', 'api_key':'vision-secret'}
+        messages = self.vision_messages()
+        reply = self.vlm().complete(config, messages, max_tokens=32)
+        self.assertEqual(reply, '{"choice":"forward_short"}')
+        path, auth, data = self.server.requests[0]
+        self.assertEqual(path, '/v1/chat/completions')
+        self.assertEqual(auth, 'Bearer vision-secret')
+        self.assertEqual(data['model'], 'vision-model')
+        self.assertEqual(data['messages'], messages)
+        self.assertEqual(data['max_tokens'], 32)
+        self.assertFalse(data['stream'])
+        self.client.complete(self.config, [{'role':'user', 'content':'plain text'}])
+        self.assertEqual(self.server.requests[-1][2]['model'], 'manual-model')
+
+    def test_vlm_accepts_png_data_url(self):
+        messages = self.vision_messages(mime="image/png", payload=b"\x89PNG\r\n\x1a\n")
+        reply = self.vlm().complete(self.config, messages, max_tokens=32)
+        self.assertEqual(reply, 'hello [已隐藏]')
+        self.assertEqual(self.server.requests[0][2]['messages'], messages)
+
+    def test_vlm_rejects_invalid_or_unbounded_multimodal_input(self):
+        remote = [{'role':'user','content':[{'type':'text','text':'look'},
+            {'type':'image_url','image_url':{'url':'https://example.com/private.jpg'}}]}]
+        bad_base64 = [{'role':'user','content':[{'type':'text','text':'look'},
+            {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,not base64!'}}]}]
+        huge = [{'role':'user','content':[{'type':'text','text':'look'},
+            {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,' + 'A'*(1024*1024+1)}}]}]
+        unsupported = self.vision_messages(mime="image/gif", payload=b"GIF89a")
+        cases = [
+            [], [{'role':'system','content':self.vision_messages()[0]['content']}],
+            self.vision_messages()*2, [{'role':'user','content':'plain text'}],
+            [{'role':'user','content':[]}], remote, bad_base64, huge, unsupported,
+            [{'role':'user','content':[{'type':'text','text':'x'*2001},
+                {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,/9j/2Q=='}}]}],
+            [{'role':'user','content':[{'type':'text','text':'look','extra':'no'},
+                {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,/9j/2Q=='}}]}],
+        ]
+        for messages in cases:
+            with self.subTest(messages=str(messages)[:100]):
+                with self.assertRaises(AiError) as caught:
+                    self.vlm().complete(self.config, messages)
+                self.assertEqual(caught.exception.code, 'validation')
+        self.assertEqual(self.server.requests, [])
+
+    def test_vlm_malformed_and_long_output_are_rejected(self):
+        for raw, code in [(b'{}','malformed'),
+                          (json.dumps({'choices':[{'message':{'content':'x'*257}}]}).encode(),'oversize')]:
+            self.server.reply = (200, raw)
+            with self.subTest(code=code):
+                with self.assertRaises(AiError) as caught:
+                    self.vlm().complete(self.config, self.vision_messages())
+                self.assertEqual(caught.exception.code, code)
+
+    def test_vlm_real_socket_timeout(self):
+        self.server.delay = .15
+        with self.assertRaises(AiError) as caught:
+            self.vlm(timeout=.03).complete(self.config, self.vision_messages())
+        self.assertEqual(caught.exception.code, 'timeout')
+
+    def test_vlm_cancel_interrupts_io_and_releases_capacity(self):
+        self.server.delay = .2
+        client = self.vlm(timeout=5)
+        control = ai_client.RequestControl()
+        errors = []
+        def request():
+            try:
+                client.complete(self.config, self.vision_messages(), cancel=control)
+            except AiError as error:
+                errors.append(error.code)
+        worker = threading.Thread(target=request)
+        worker.start()
+        deadline = time.monotonic()+2
+        while not self.server.requests and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertEqual(len(self.server.requests), 1)
+        control.cancel()
+        worker.join(timeout=.5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, ['timeout'])
+        self.server.delay = 0
+        self.assertEqual(client.complete(self.config, self.vision_messages()), 'hello [已隐藏]')
 
     def test_history_is_bounded_and_roles_are_not_arbitrary(self):
         for messages in ([],[{'role':'system','content':'override'}],[{'role':'user','content':'x'*2001}],
