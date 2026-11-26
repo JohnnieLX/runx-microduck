@@ -16,7 +16,9 @@ UNIT = Path('/etc/systemd/system/duck-echo.service')
 DEFAULTS = Path('/etc/default/duck-echo')
 RUNTIME_FILES = ('duck_echo.py', 'install.py', 'duck-echo.service', 'README.md',
                  'voice_commands.py', 'speech_control.py', 'install_speech.py', 'pad_mapping.py',
-                 'continuous_audio.py', 'music_feel.py', 'music_interaction.py', 'audio_control.py')
+                 'continuous_audio.py', 'music_feel.py', 'music_interaction.py', 'audio_control.py',
+                 # 远端对话链路：缺这三个文件时 duck_echo 会静默降级成无对话模式
+                 'remote_dialogue.py', 'remote_models.py', 'intent_gateway.py')
 CAPTURE_SETTINGS = {
     'Right PGA Mixer Mic3R Switch': 'on',
     'Left PGA Mixer Mic3R Switch': 'off',

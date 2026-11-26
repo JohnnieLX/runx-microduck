@@ -23,6 +23,13 @@ class RuntimePackagingTests(unittest.TestCase):
         self.assertIn('RuntimeDirectoryMode=0700', unit)
         self.assertIn('--control-socket /run/duck-echo/control.sock', unit)
 
+    def test_remote_dialogue_modules_are_installed_and_network_is_allowed(self):
+        # 对话模块不在清单里时 duck_echo 会静默降级成无对话模式，所以钉住这份清单。
+        self.assertTrue({'remote_dialogue.py', 'remote_models.py', 'intent_gateway.py'}
+                        <= set(install.RUNTIME_FILES))
+        unit = (Path(install.__file__).parent / 'duck-echo.service').read_text()
+        self.assertIn('RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6', unit)
+
     def test_service_default_is_native_duck_and_explicit_echo_is_configurable(self):
         unit = (Path(install.__file__).parent / 'duck-echo.service').read_text()
         self.assertIn('Environment=ECHO_REPLY_MODE=duck', unit)
