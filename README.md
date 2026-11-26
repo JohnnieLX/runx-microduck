@@ -13,7 +13,7 @@ Studio 网页电源控制、升级链路可靠性修复等，逐条记录见 [CH
 > 采购、打印、装配、标定、镜像烧录这些复刻教程都在原始 README 和下面的[资料导航](#资料导航)里；
 > 本文件只回答三件事：这个仓库是什么、跟上游有什么不同、从哪里开始。
 
-<p align="center"><a href="software/studio/README.md"><img src="assets/studio-overview-20261025-demo.jpg" alt="Microduck Studio 网页中控界面，设备读数为模拟数据" width="920"></a><br><sub>Studio 网页中控，设备读数为模拟数据</sub></p>
+<p align="center"><img src="assets/studio-overview-20261025-demo.jpg" alt="Microduck Studio 网页中控界面，设备读数为模拟数据" width="920"><br><sub>Studio 网页中控，设备读数为模拟数据</sub></p>
 
 ## 这是什么
 
@@ -25,7 +25,7 @@ Studio 网页电源控制、升级链路可靠性修复等，逐条记录见 [CH
 | 部分 | 位置 | 说明 |
 |---|---|---|
 | 复刻镜像与软件包 | `software/image/`、上游[发布页](https://github.com/fanhao375/microduck-replica/releases/latest) | 可烧录系统镜像、OTA 升级包 |
-| 网页中控 | [software/studio/](software/studio/README.md) | 配网、标定、遥控、设备状态、模型与电源管理 |
+| 网页中控 | `通用工具/studio/`（本仓库外） | 配网、标定、遥控、设备状态、模型与电源管理 |
 | 语音链路 | [software/duck-echo/](software/duck-echo/README.md) | 板端采集回放，识别／应答／合成走自建服务 |
 | 升级引擎编排层 | `software/updater/` | 签名校验、原子替换、失败回滚 |
 
@@ -61,6 +61,15 @@ Studio 网页电源控制、升级链路可靠性修复等，逐条记录见 [CH
 - 视觉多模态（VLM 看图）代码已在分支内，但按计划暂不启用；
 - 摄像头在镜像里默认是测试源，真实摄像头与 ToF 的验证范围见上游版说明。
 
+## 上游新增（2026-11-04 之后，本仓未验收）
+
+本仓只在 **Radxa ZERO 3W** 上做过实物验证。以下内容为上游同期新增，直接链到上游：
+
+- **按主板下载镜像**：[ZERO 3W 20261104](https://github.com/fanhao375/microduck-replica/releases/tag/microduck-replica-image-20261104) · [Cubie A7Z preview1](https://github.com/Liangjin5437/microduck-replica/releases/tag/a7z-duck-image-20261109-preview1) · [Orange Pi Zero 3W r2](https://github.com/Liangjin5437/microduck-replica/releases/tag/orangepi-zero3w-20261112-r2)。后两块板卡的适配代码在 `radxa-cubie-a7z/` 与 `software/orangepi-zero3w/`，本仓未做实物验收。
+- **3D 接线图**：[在线查看](https://fanhao375.github.io/microduck-replica/wiring3d/)，可旋转、按步骤高亮每根线。
+- **动作广场**：[在线查看](https://fanhao375.github.io/microduck-replica/motion-plaza/)，8 个动作的仿真预览、来源与动作包下载。
+- **正式软件 2026.11.25**：Studio 侧栏「模型」改为「动作」页，可导入动作包、换手柄键；设置里可选板载 / 外接 / 双路麦克风。
+
 ## 从哪里开始
 
 | 想做的事 | 入口 |
@@ -68,7 +77,7 @@ Studio 网页电源控制、升级链路可靠性修复等，逐条记录见 [CH
 | 第一次上手：烧镜像 → 配网 → 标定 → 遥控 | [首次使用指南](docs/上手指南/README.md)、[上游原始 README](README-upstream.md) |
 | 先看鸭子能跑成什么样 | 上游 README 的[实机演示](README-upstream.md#鸭子现在的样子) |
 | 打印与装配 | [CAD 仓库](https://github.com/fanhao375/microduck-replica-cad)、[BOM 采购清单](BOM/README.md)、上游 README 的[装配视频教程](README-upstream.md#-装配视频教程) |
-| 改软件、看接口 | [software/studio/](software/studio/README.md)、[software/duck-echo/](software/duck-echo/README.md) |
+| 改软件、看接口 | [software/duck-echo/](software/duck-echo/README.md)、`通用工具/studio/`（本仓库外） |
 | 想知道踩过哪些坑 | [踩坑记录](踩坑记录.md)、[调试记录](调试记录.md)、[构建日志](构建日志.md) |
 
 软件版本沿革沿用上游基线：镜像基线 20261027，之后软件包修订到 2026.10.3101，
@@ -81,7 +90,7 @@ Studio 网页电源控制、升级链路可靠性修复等，逐条记录见 [CH
 | 项目 | 仓库位置 | 说明与入口 |
 |---|---|---|
 | 使用与装配 | [CAD 仓库](https://github.com/fanhao375/microduck-replica-cad) · [BOM/](BOM/README.md) | [首次使用指南](docs/上手指南/README.md) · [采购清单](BOM/README.md) · [装配视频](README-upstream.md#-装配视频教程) |
-| 软件与镜像 | [software/](software/README.md) | [Studio 中控](software/studio/README.md) · [镜像构建](software/image/README.md) · [语音链路](software/duck-echo/README.md) |
+| 软件与镜像 | [software/](software/README.md) | Studio 中控（`通用工具/studio/`） · [镜像构建](software/image/README.md) · [语音链路](software/duck-echo/README.md) |
 | 训练平台与工程 | [software/training-studio/](software/training-studio/README.md)<br>[software/training/](software/training/README.md) | 网页训练工作台、仿真环境与模型导出 |
 | 电气与固件 | [hardware/](hardware/README.md) | [电路板工程](hardware/README.md) · [IMU 固件](hardware/imu_to_dxl/README.md) |
 | 调试与分析工具 | [tools/](tools/README.md) | [工具导航](tools/README.md) · 烧卡、串口调试、飞特资料和分析脚本 |
