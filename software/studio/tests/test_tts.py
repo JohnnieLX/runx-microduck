@@ -149,3 +149,78 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(r['text'],'你好');self.assertEqual(r['speech']['reason'],'disabled')
 if __name__=='__main__':unittest.main()
 
+
+class CustomTtsTests(unittest.TestCase):
+    """自建 /tts 服务：无 Key 也能用，公网明文仍拒，试听返回 WAV。"""
+
+    def setUp(self):
+        import http.server, threading, tempfile, os, pathlib
+        self.tmp = tempfile.TemporaryDirectory()
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                self.rfile.read(length or 0)
+                if self.path.startswith('/tts?whole=1'):
+                    body = _wav(24000, b'\x01\x00' * 240)
+                    self.send_response(200); self.send_header('Content-Type', 'audio/wav')
+                else:
+                    body = b'\x02\x00' * 2205
+                    self.send_response(200); self.send_header('Content-Type', 'audio/L16')
+                    self.send_header('X-Sample-Rate', '22050')
+                self.send_header('Content-Length', str(len(body))); self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = 'http://127.0.0.1:%d' % self.server.server_address[1]
+        self.service = TtsService(self.tmp.name)
+
+    def tearDown(self):
+        self.server.shutdown(); self.server.server_close(); self.tmp.cleanup()
+
+    def save(self, **overrides):
+        values = {'enabled': True, 'speaker': 'default', 'api_key': '', 'clear_key': False,
+                  'provider': 'custom', 'base_url': self.base}
+        values.update(overrides)
+        return self.service.save(values)
+
+    def test_custom_provider_needs_no_api_key(self):
+        view = self.save()
+        self.assertEqual(view['provider'], 'custom')
+        self.assertEqual(view['base_url'], self.base)
+        self.assertFalse(view['key_configured'])
+
+    def test_public_plain_http_is_rejected(self):
+        with self.assertRaises(AiError):
+            self.save(base_url='http://api.example.com')
+        self.save(base_url='http://192.168.3.10:1181')
+        self.save(base_url='https://voice.example.com')
+
+    def test_volcano_still_requires_key_when_enabled(self):
+        with self.assertRaises(AiError):
+            self.service.save({'enabled': True, 'speaker': 'zh_female_vv_uranus_bigtts',
+                               'api_key': '', 'clear_key': False, 'provider': 'volcano',
+                               'base_url': ''})
+
+    def test_preview_returns_wav_from_custom_service(self):
+        import asyncio
+        self.save()
+        result = asyncio.run(self.service.preview())
+        self.assertEqual(result['mime'], 'audio/wav')
+        self.assertEqual(base64.b64decode(result['data'])[:4], b'RIFF')
+
+    def test_long_text_is_split_for_the_custom_contract(self):
+        from studio.tts import _chunks
+        text = '这是一个句子。' * 400
+        pieces = _chunks(text)
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(len(piece) <= 1800 for piece in pieces))
+        self.assertIn('这是一个句子。', ''.join(pieces))
+
+
+def _wav(rate, frames):
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(frames)
+    return out.getvalue()

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 import wave
 from pathlib import Path
@@ -24,8 +25,88 @@ PROVIDERS = {
     'volcano_agent_plan': ENDPOINT,
     'volcano': '/api/v3/tts/unidirectional',
 }
+# 自建服务：说项目自己的 /tts 契约（POST {text,voice,format} → 22050 Hz 单声道 PCM），
+# 用来把网页朗读也接到局域网/自建的语音合成上。
+CUSTOM = 'custom'
+CUSTOM_VOICE = 'default'
 MAX_AUDIO = 8 * 1024 * 1024
 PREVIEW_TEXT = '你好，我是小鸭子。语音回复已经准备好了。'
+
+
+def _private_or_loopback(host):
+    import ipaddress
+    if host in ('localhost', '127.0.0.1', '::1'):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local
+
+
+def _custom_url_ok(url):
+    """与 duck-echo 同一条规则：公网必须 https，明文 http 只限本机/内网。"""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    if parsed.scheme == 'http' and not _private_or_loopback(parsed.hostname):
+        return False
+    return True
+
+
+
+CUSTOM_CHUNK = 1800
+
+
+def _sample_rate(value):
+    try:
+        rate = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 22050
+    return rate if 8000 <= rate <= 48000 else 22050
+
+
+def _post_custom(url, payload, api_key, timeout):
+    """POST 到自建 /tts，返回 (status, headers, body)。body 读取有上限。"""
+    parsed = urllib.parse.urlsplit(url)
+    factory = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    connection = factory(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        path = parsed.path or '/'
+        if parsed.query:
+            path += '?' + parsed.query
+        headers = {'Content-Type': 'application/json', 'Accept': 'audio/wav, audio/L16, */*'}
+        if api_key:
+            headers['Authorization'] = 'Bearer ' + api_key
+        connection.request('POST', path, body=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                           headers=headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read(MAX_AUDIO + 1)
+    finally:
+        connection.close()
+
+
+def _chunks(text, limit=CUSTOM_CHUNK):
+    """自建 /tts 单段最多 2000 字，按句子切开，避免整段长文被拒。"""
+    pieces, current = [], ''
+    for char in text:
+        current += char
+        if len(current) >= limit and char in '。！？；\n':
+            pieces.append(current); current = ''
+    if current.strip():
+        pieces.append(current)
+    out = []
+    for piece in pieces:
+        while len(piece) > limit:
+            out.append(piece[:limit]); piece = piece[limit:]
+        if piece.strip():
+            out.append(piece)
+    return out or [text]
 
 class TtsService:
     def __init__(self, state_dir):
@@ -46,14 +127,20 @@ class TtsService:
             raise AiError('state','语音设置存储目录尚未配置',503)
         try:
             if not self.path.exists():
-                return {'enabled': False, 'speaker': DEFAULT_SPEAKER, 'api_key': '', 'provider': 'volcano_agent_plan'}
+                return {'enabled': False, 'speaker': DEFAULT_SPEAKER, 'api_key': '',
+                        'provider': 'volcano_agent_plan', 'base_url': ''}
             v = json.loads(self.path.read_text(encoding='utf-8'))
             if not isinstance(v,dict):raise ValueError()
             v.setdefault('provider', 'volcano_agent_plan')
-            if (set(v) != {'enabled','speaker','api_key','provider'} or not isinstance(v['provider'], str)
-                or v['provider'] not in PROVIDERS or type(v['enabled']) is not bool
+            v.setdefault('base_url', '')
+            allowed = {'enabled','speaker','api_key','provider','base_url'}
+            if (set(v) != allowed or not isinstance(v['provider'], str)
+                or (v['provider'] not in PROVIDERS and v['provider'] != CUSTOM) or type(v['enabled']) is not bool
                 or not isinstance(v['api_key'], str) or len(v['api_key']) > 4096
+                or not isinstance(v['base_url'], str) or len(v['base_url']) > 300
                 or not isinstance(v['speaker'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',v['speaker'])):
+                raise ValueError()
+            if v['provider'] == CUSTOM and not _custom_url_ok(v['base_url']):
                 raise ValueError()
             return v
         except (OSError, ValueError, TypeError, KeyError):
@@ -62,14 +149,20 @@ class TtsService:
     def view(self):
         with self.lock:
             v = self._read()
-            return {'enabled':v['enabled'], 'speaker':v['speaker'], 'provider':v['provider'], 'key_configured':bool(v['api_key']),
+            return {'enabled':v['enabled'], 'speaker':v['speaker'], 'provider':v['provider'],
+                    'base_url':v.get('base_url',''), 'key_configured':bool(v['api_key']),
                     'status':dict(self.status)}
 
     def save(self, values):
-        if not isinstance(values,dict) or set(values) not in ({'enabled','speaker','api_key','clear_key'}, {'enabled','speaker','api_key','clear_key','provider'}):
+        required = {'enabled','speaker','api_key','clear_key'}
+        allowed = required | {'provider','base_url'}
+        if not isinstance(values,dict) or not required <= set(values) <= allowed:
             raise AiError('validation','语音设置参数不正确')
-        if 'provider' in values and (not isinstance(values['provider'], str) or values['provider'] not in PROVIDERS):
+        if 'provider' in values and (not isinstance(values['provider'], str)
+                                     or (values['provider'] not in PROVIDERS and values['provider'] != CUSTOM)):
             raise AiError('validation','请选择支持的语音服务')
+        if 'base_url' in values and (not isinstance(values['base_url'], str) or len(values['base_url']) > 300):
+            raise AiError('validation','自定义语音地址过长')
         if (type(values['enabled']) is not bool or type(values['clear_key']) is not bool
             or not isinstance(values['speaker'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,160}',values['speaker'])
             or not isinstance(values['api_key'],str) or len(values['api_key']) > 4096
@@ -79,10 +172,16 @@ class TtsService:
             old = self._read()
             v = {k:values[k] for k in ('enabled','speaker','api_key')}
             v['provider'] = values.get('provider', old['provider'])
+            v['base_url'] = values.get('base_url', old.get('base_url','')).strip().rstrip('/')
             previous_key = old['api_key'] if v['provider'] == old['provider'] else ''
             v['api_key'] = '' if values['clear_key'] else values['api_key'] or previous_key
-            if v['enabled'] and not v['api_key']:
-                raise AiError('tts_key','请先配置语音 API Key')
+            if v['provider'] == CUSTOM:
+                if not _custom_url_ok(v['base_url']):
+                    raise AiError('validation','自定义语音地址须为 http(s)；公网用 https，明文 http 仅限本机或内网')
+            else:
+                v['base_url'] = ''
+                if v['enabled'] and not v['api_key']:
+                    raise AiError('tts_key','请先配置语音 API Key')
             self.path.parent.mkdir(parents=True,exist_ok=True)
             fd,name = tempfile.mkstemp(prefix='.tts-',dir=self.path.parent)
             try:
@@ -100,7 +199,7 @@ class TtsService:
             config = self._read()
             if automatic and not config['enabled']:
                 return {'started':False,'reason':'disabled'}
-            if not config['api_key']:
+            if not config['api_key'] and config['provider'] != CUSTOM:
                 raise AiError('tts_key','请先保存所选语音服务的 API Key')
             if self.task and not self.task.done():
                 raise AiError('tts_busy','正在播放，请先停止或等本段结束',409)
@@ -129,7 +228,7 @@ class TtsService:
     async def preview(self):
         with self.lock:
             config = self._read()
-            if not config['api_key']:
+            if not config['api_key'] and config['provider'] != CUSTOM:
                 raise AiError('tts_key', '请先保存所选语音服务的 API Key')
             if self.preview_busy:
                 raise AiError('tts_busy', '正在生成浏览器试听，请稍后再试', 409)
@@ -138,6 +237,8 @@ class TtsService:
 
     def _preview(self, config):
         """Generate a short WAV in memory; never open the device sound card."""
+        if config['provider'] == CUSTOM:
+            return self._preview_custom(config)
         conn = None
         try:
             conn = http.client.HTTPSConnection('openspeech.bytedance.com', timeout=10,
@@ -195,7 +296,115 @@ class TtsService:
                 with self.lock:
                     self.preview_busy = False
 
+
+    def _preview_custom(self, config):
+        try:
+            status, headers, body = _post_custom(config['base_url'] + '/tts?whole=1',
+                                                 {'text': PREVIEW_TEXT, 'voice': config['speaker']},
+                                                 config['api_key'], 15)
+            if status != 200:
+                raise AiError('tts_http', f'语音服务返回 HTTP {status}，请检查地址与 Key')
+            if not body:
+                raise AiError('tts_protocol', '语音服务没有返回音频')
+            if len(body) > 2 * 1024 * 1024:
+                raise AiError('tts_size', '试听音频过大')
+            if (headers.get('Content-Type') or '').lower().startswith('audio/wav') or body[:4] == b'RIFF':
+                data = body
+            else:
+                pcm = body if len(body) % 2 == 0 else body[:-1]
+                output = io.BytesIO()
+                with wave.open(output, 'wb') as wav:
+                    wav.setnchannels(1); wav.setsampwidth(2)
+                    wav.setframerate(_sample_rate(headers.get('X-Sample-Rate')))
+                    wav.writeframes(pcm)
+                data = output.getvalue()
+            return {'mime': 'audio/wav', 'data': base64.b64encode(data).decode('ascii')}
+        except AiError:
+            raise
+        except Exception:
+            raise AiError('tts_preview', '试听生成失败，请检查地址、网络和声卡') from None
+        finally:
+            with self.lock:
+                self.preview_busy = False
+
+    def _stream_custom(self, config, text, cancel):
+        player = None
+        total = 0
+        deadline = time.monotonic() + 120
+        try:
+            audio = bytearray(); rate = 22050
+            for piece in _chunks(text):
+                if cancel.is_set():
+                    with self.lock:
+                        self.status['state'] = 'idle'
+                    return
+                status, headers, body = _post_custom(config['base_url'] + '/tts',
+                                                     {'text': piece, 'voice': config['speaker'],
+                                                      'format': 'pcm_s16le'},
+                                                     config['api_key'], 20)
+                if status != 200:
+                    raise AiError('tts_http', f'语音服务返回 HTTP {status}，请检查地址与 Key')
+                if not body:
+                    raise AiError('tts_protocol', '语音服务没有返回音频')
+                audio.extend(body if len(body) % 2 == 0 else body[:-1])
+                rate = _sample_rate(headers.get('X-Sample-Rate'))
+                if len(audio) > MAX_AUDIO:
+                    raise AiError('tts_size', '本段语音过长，请缩短回复')
+            total = len(audio)
+            if not total:
+                raise AiError('tts_protocol', '语音流中断或没有音频，请重试')
+            player = subprocess.Popen(['/usr/bin/aplay', '-q', '-D', 'plughw:CARD=aic3104,DEV=0',
+                                       '-t', 'raw', '-f', 'S16_LE', '-r', str(rate), '-c', '1'],
+                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            os.set_blocking(player.stdin.fileno(), False)
+            with self.lock:
+                self.player = player; self.status['state'] = 'playing'
+            pos = 0
+            while pos < total and not cancel.is_set():
+                if time.monotonic() > deadline:
+                    raise AiError('tts_timeout', '语音播放超时')
+                if player.poll() is not None:
+                    raise AiError('tts_audio', '鸭子扬声器播放失败，请检查声卡是否被占用')
+                if select.select([], [player.stdin], [], .2)[1]:
+                    try:
+                        pos += os.write(player.stdin.fileno(), audio[pos:pos + 8192])
+                        self.started.set(); self.playback.set()
+                    except BlockingIOError:
+                        pass
+                with self.lock:
+                    self.status['bytes'] = pos
+            if not cancel.is_set():
+                player.stdin.close()
+                while player.poll() is None and not cancel.wait(.1):
+                    if time.monotonic() > deadline:
+                        raise AiError('tts_timeout', '语音播放超时')
+                if not cancel.is_set() and player.returncode != 0:
+                    raise AiError('tts_audio', '扬声器播放失败')
+            with self.lock:
+                self.status.update(state='idle' if cancel.is_set() else 'done', error=None, bytes=pos)
+        except Exception as error:
+            message = str(error) if isinstance(error, AiError) else '语音连接或播放失败，请检查地址、网络和声卡'
+            with self.lock:
+                self.status.update(state='idle' if cancel.is_set() else 'error',
+                                   error=None if cancel.is_set() else message, bytes=total)
+        finally:
+            self.playback.clear()
+            if player:
+                if player.poll() is None:
+                    player.terminate()
+                try:
+                    player.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    player.kill(); player.wait()
+                if player.stdin and not player.stdin.closed:
+                    player.stdin.close()
+            with self.lock:
+                self.player = None
+
     def _stream(self,config,text,cancel):
+        if config['provider'] == CUSTOM:
+            return self._stream_custom(config,text,cancel)
         conn = player = None
         total = 0
         deadline = time.monotonic()+120
