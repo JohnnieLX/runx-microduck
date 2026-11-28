@@ -50,12 +50,32 @@ def frozen_manifest_module(archive, filename):
     exec(compile(data,name,'exec'),module.__dict__)
     return module
 
-def build(repo, ref, version, output, signing_key, public_key, minisign='minisign', changelog='', zstd='zstd', native_robotd=None, native_padd=None):
+def _frozen_merge(archives):
+    """Join several `git archive` tars into one frozen tree."""
+    buffer=io.BytesIO()
+    with tarfile.open(fileobj=buffer,mode='w') as dest:
+        for data in archives:
+            with tarfile.open(fileobj=io.BytesIO(data)) as source:
+                for item in source:
+                    dest.addfile(item,source.extractfile(item) if item.isfile() else None)
+    return buffer.getvalue()
+
+def build(repo, ref, version, output, signing_key, public_key, minisign='minisign', changelog='', zstd='zstd', native_robotd=None, native_padd=None, studio_repo=None, studio_ref=None):
     if not valid_version(version): raise ValueError('version must be SemVer')
     if native_padd is not None and native_robotd is None:
         raise ValueError('controller bundle requires an explicit matching robotd input')
     revision=subprocess.check_output(['git','-C',str(repo),'rev-parse','--verify',ref+'^{commit}'],text=True).strip()
-    frozen=subprocess.check_output(['git','-C',str(repo),'archive','--format=tar',revision,'software/studio','software/duck-echo'])
+    # Studio and the voice daemon may live in different trees: this fork keeps
+    # duck-echo on `our-fork` while Studio tracks upstream `master`. Both are
+    # frozen into one artifact so the package stays a single signed unit.
+    studio_source=Path(studio_repo) if studio_repo else Path(repo)
+    studio_revision=revision if studio_repo is None and studio_ref is None else subprocess.check_output(
+        ['git','-C',str(studio_source),'rev-parse','--verify',(studio_ref or ref)+'^{commit}'],text=True).strip()
+    frozen=_frozen_merge([
+        subprocess.check_output(['git','-C',str(studio_source),'archive','--format=tar',studio_revision,'software/studio']),
+        subprocess.check_output(['git','-C',str(repo),'archive','--format=tar',revision,'software/duck-echo']),
+    ])
+    if studio_revision!=revision: print(f'studio revision {studio_revision[:12]} != voice revision {revision[:12]}')
     contracts=frozen_voice_contract(frozen)
     if native_padd is not None and contracts!={'padd_mapping':1}:
         raise ValueError('controller bundle requires the declared voice mapping contract')
@@ -115,6 +135,7 @@ def build(repo, ref, version, output, signing_key, public_key, minisign='minisig
                 info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o755 if name.rsplit('/',1)[-1] in ('robotd','padd') else 0o644
                 add(info,io.BytesIO(data))
         metadata={'version':version,'source_revision':revision,'files':files}
+        if studio_revision!=revision:metadata['studio_revision']=studio_revision
         if contracts:metadata['contracts']=contracts
         provenance=json.dumps(metadata,sort_keys=True,indent=2).encode()
         info=tarfile.TarInfo('suite-version.json'); info.size=len(provenance); info.mode=0o644
@@ -157,5 +178,7 @@ if __name__=='__main__':
     parser.add_argument('--minisign',default='minisign'); parser.add_argument('--zstd',default='zstd'); parser.add_argument('--changelog',default='')
     parser.add_argument('--native-robotd',help='Optional reviewed Qinmo AArch64 ELF; all identities are fixed and verified')
     parser.add_argument('--native-padd',help='Reviewed AArch64 padd companion; requires the matching explicit robotd input')
+    parser.add_argument('--studio-repo',help='Where software/studio comes from; defaults to --repo')
+    parser.add_argument('--studio-ref',help='Studio ref inside --studio-repo; defaults to --ref')
     args=vars(parser.parse_args())
     print(build(**{key.replace('-','_'):value for key,value in args.items()}))
