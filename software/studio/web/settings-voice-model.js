@@ -6,6 +6,8 @@ export function VoiceModelSettings({ api }) {
   const [data, setData] = useState(null);
   const [model, setModel] = useState(''), [baseUrl, setBaseUrl] = useState('');
   const [key, setKey] = useState(''), [voice, setVoice] = useState('');
+  const [ttsUrl, setTtsUrl] = useState(''), [ttsKey, setTtsKey] = useState('');
+  const [asrUrl, setAsrUrl] = useState(''), [asrKey, setAsrKey] = useState('');
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
 
   const apply = (voiceData) => {
@@ -13,6 +15,8 @@ export function VoiceModelSettings({ api }) {
     setModel(voiceData.studio.model || '');
     setBaseUrl(voiceData.studio.base_url || '');
     setVoice(voiceData.studio.tts_voice || '');
+    setTtsUrl(voiceData.studio.tts_base_url || '');
+    setAsrUrl(voiceData.studio.asr_base_url || '');
   };
 
   useEffect(() => {
@@ -45,11 +49,14 @@ export function VoiceModelSettings({ api }) {
   };
 
   const save = () => send(
-    { op: 'voice_save', settings: { model, base_url: baseUrl, api_key: key, tts_voice: voice } },
-    () => { setKey(''); setNotice('已保存，下一轮语音对话生效（不用重启）'); });
+    { op: 'voice_save', settings: { model, base_url: baseUrl, api_key: key, tts_voice: voice,
+                                    tts_base_url: ttsUrl, tts_api_key: ttsKey,
+                                    asr_base_url: asrUrl, asr_api_key: asrKey } },
+    () => { setKey(''); setTtsKey(''); setAsrKey(''); setNotice('已保存，下一轮语音对话生效（不用重启）'); });
 
   const clear = () => send({ op: 'voice_clear' }, () => {
     setModel(''); setBaseUrl(''); setVoice(''); setKey('');
+    setTtsUrl(''); setAsrUrl(''); setTtsKey(''); setAsrKey('');
     setNotice('已清除自定义模型，回落到系统配置');
   });
 
@@ -79,6 +86,30 @@ export function VoiceModelSettings({ api }) {
                placeholder=${data?.studio?.has_key ? '已保存，留空则不修改' : (system.has_key ? '留空沿用系统配置的 Key' : '这个接口需要 Key 时填写')}
                onInput=${e => setKey(e.currentTarget.value)} /></label>
     </div>
+    <details style="margin:6px 0 4px">
+      <summary style="cursor:pointer;font-size:13px">高级：自定义语音接口（可选）</summary>
+      <p style="font-size:12px">三项默认都用系统配置的语音服务。接自建服务时分别填：识别（ASR）、合成（TTS）。
+         地址可以直接写完整接口（如 <code>https://x/v1/chat/completions</code>），不用自己拼路径；
+         局域网 <code>http://192.168.x.x</code> 也允许，公网必须 https。</p>
+      <div class="ai-fields">
+        <label>ASR 地址
+          <input aria-label="ASR 接口地址" maxlength="300" value=${asrUrl} spellcheck="false"
+                 placeholder=${system.asr_base_url || '留空沿用系统配置'}
+                 onInput=${e => setAsrUrl(e.currentTarget.value)} /></label>
+        <label>ASR Key
+          <input aria-label="ASR API Key" type="password" maxlength="300" value=${asrKey}
+                 autocomplete="off" placeholder=${data?.studio?.asr_has_key ? '已保存，留空则不修改' : '留空沿用系统配置'}
+                 onInput=${e => setAsrKey(e.currentTarget.value)} /></label>
+        <label>TTS 地址
+          <input aria-label="TTS 接口地址" maxlength="300" value=${ttsUrl} spellcheck="false"
+                 placeholder=${system.tts_base_url || '留空沿用系统配置'}
+                 onInput=${e => setTtsUrl(e.currentTarget.value)} /></label>
+        <label>TTS Key
+          <input aria-label="TTS API Key" type="password" maxlength="300" value=${ttsKey}
+                 autocomplete="off" placeholder=${data?.studio?.tts_has_key ? '已保存，留空则不修改' : '留空沿用系统配置'}
+                 onInput=${e => setTtsKey(e.currentTarget.value)} /></label>
+      </div>
+    </details>
     <div class="ai-actions">
       <button class="btn primary" type="button" data-voice="save" disabled=${busy || !model.trim()} onClick=${save}>保存</button>
       <button class="btn" type="button" data-voice="clear" disabled=${busy || !data?.studio?.model} onClick=${clear}>清除自定义</button>

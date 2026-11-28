@@ -38,6 +38,7 @@ class VoiceModelTests(unittest.TestCase):
                                   'api_key': 'sk-own', 'tts_voice': 'zh-female'})
         self.assertEqual(view['effective'], {'model': 'qwen2.5:7b',
                                              'base_url': 'https://llm.example/v1',
+                                             'tts_base_url': '', 'asr_base_url': '',
                                              'source': 'studio'})
         self.assertTrue(view['studio']['has_key'])
         path = self.root / 'voice-dialogue.json'
@@ -58,6 +59,27 @@ class VoiceModelTests(unittest.TestCase):
         self.assertEqual(view['effective']['source'], 'system')
         self.assertFalse((self.root / 'voice-dialogue.json').exists())
         self.assertEqual(self.service.clear()['effective']['source'], 'system')  # 幂等
+
+    def test_custom_tts_and_asr_endpoints(self):
+        view = self.service.save({'model': 'model-x',
+                                  'tts_base_url': 'http://192.168.3.10:1181/tts',
+                                  'tts_api_key': 'sk-tts',
+                                  'asr_base_url': 'http://127.0.0.1:1181',
+                                  'asr_api_key': 'sk-asr'})
+        self.assertEqual(view['effective']['tts_base_url'], 'http://192.168.3.10:1181/tts')
+        self.assertEqual(view['effective']['asr_base_url'], 'http://127.0.0.1:1181')
+        self.assertTrue(view['studio']['tts_has_key'])
+        self.assertTrue(view['studio']['asr_has_key'])
+        self.assertNotIn('sk-tts', json.dumps(view, ensure_ascii=False))
+
+    def test_public_plain_http_is_rejected_but_private_is_allowed(self):
+        with self.assertRaises(AiError):
+            self.service.save({'model': 'model-x', 'base_url': 'http://api.example.com/v1'})
+        self.service.save({'model': 'model-x', 'base_url': 'http://10.0.0.9:11434/v1'})
+
+    def test_asr_can_switch_back_to_local(self):
+        view = self.service.save({'model': 'model-x', 'asr_base_url': 'local'})
+        self.assertEqual(view['effective']['asr_base_url'], 'local')
 
     def test_model_is_required(self):
         with self.assertRaises(AiError) as caught:

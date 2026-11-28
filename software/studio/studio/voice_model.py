@@ -7,6 +7,7 @@
 
 优先级由 duck-echo 决定：本文件 > /etc/default/duck-echo > 内置默认值。
 """
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,23 @@ from .ai_connections import AiError
 
 CONFIG = Path('/var/lib/microduck-studio/voice-dialogue.json')
 DEFAULTS = Path('/etc/default/duck-echo')
-FIELDS = ('model', 'base_url', 'api_key', 'tts_voice')
-LIMITS = {'model': 120, 'base_url': 300, 'api_key': 300, 'tts_voice': 80}
+FIELDS = ('model', 'base_url', 'api_key', 'tts_voice',
+          'tts_base_url', 'tts_api_key', 'asr_base_url', 'asr_api_key')
+URL_FIELDS = ('base_url', 'tts_base_url', 'asr_base_url')
+LIMITS = {'model': 120, 'base_url': 300, 'api_key': 300, 'tts_voice': 80,
+          'tts_base_url': 300, 'tts_api_key': 300, 'asr_base_url': 300, 'asr_api_key': 300}
+
+
+def _private_or_loopback(url):
+    """与 duck-echo 同一条规则：明文 HTTP 只放行本机与内网。"""
+    host = url.split('://', 1)[1].split('/', 1)[0].split(':', 1)[0].strip('[]')
+    if host in ('localhost', '127.0.0.1', '::1'):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local
 
 
 def _clean(value, name):
@@ -42,11 +58,17 @@ def _settings(body):
         value = _clean(body.get(name, ''), name)
         if not value:
             continue
-        if name == 'base_url':
+        if name in URL_FIELDS:
+            # asr_base_url 允许写 local，切回板载 Vosk
+            if name == 'asr_base_url' and value.lower() == 'local':
+                clean[name] = 'local'
+                continue
             if not value.lower().startswith(('http://', 'https://')):
-                raise AiError('validation', 'base_url 须以 http:// 或 https:// 开头')
+                raise AiError('validation', f'{name} 须以 http:// 或 https:// 开头')
             if any(char.isspace() for char in value):
-                raise AiError('validation', 'base_url 不能含空白')
+                raise AiError('validation', f'{name} 不能含空白')
+            if value.lower().startswith('http://') and not _private_or_loopback(value):
+                raise AiError('validation', f'{name} 用 http:// 时只能是本机或内网地址')
         if name == 'model' and len(value) < 2:
             raise AiError('validation', 'model 太短')
         clean[name] = value
@@ -67,6 +89,8 @@ def _env():
         return {}
     return {'model': values.get('ECHO_LLM_MODEL') or '',
             'base_url': values.get('ECHO_LLM_BASE_URL') or '',
+            'tts_base_url': values.get('ECHO_TTS_BASE_URL') or '',
+            'asr_base_url': values.get('ECHO_ASR_BASE_URL') or '',
             'has_key': bool(values.get('ECHO_LLM_API_KEY'))}
 
 
@@ -85,11 +109,16 @@ class VoiceModel:
 
     def view(self):
         current, env = self.read(), _env()
-        studio = {name: current.get(name, '') for name in ('model', 'base_url', 'tts_voice')}
+        studio = {name: current.get(name, '')
+                  for name in ('model', 'base_url', 'tts_voice', 'tts_base_url', 'asr_base_url')}
         studio['has_key'] = bool(current.get('api_key'))
+        studio['tts_has_key'] = bool(current.get('tts_api_key'))
+        studio['asr_has_key'] = bool(current.get('asr_api_key'))
         # 生效值：Studio 填了的就用 Studio 的，否则落回系统配置
         effective = {'model': studio['model'] or env.get('model', ''),
                      'base_url': studio['base_url'] or env.get('base_url', ''),
+                     'tts_base_url': studio['tts_base_url'] or env.get('tts_base_url', ''),
+                     'asr_base_url': studio['asr_base_url'] or env.get('asr_base_url', ''),
                      'source': 'studio' if studio['model'] else 'system'}
         return {'studio': studio, 'system': env, 'effective': effective}
 
