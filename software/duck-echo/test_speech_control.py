@@ -1,4 +1,5 @@
 import threading
+import types
 import unittest
 
 import speech_control as speech
@@ -240,3 +241,33 @@ class LocalAsrTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DialogueRefreshTests(unittest.TestCase):
+    """Studio 改模型后，下一轮对话前热切换 LLM/TTS，不重启 daemon。"""
+
+    def make(self, refresh):
+        voice = speech.VoiceControl.__new__(speech.VoiceControl)
+        voice.dialogue = FakeDialogue()
+        voice.dialogue.llm, voice.dialogue.tts = 'old-llm', 'old-tts'
+        voice.dialogue_refresh = refresh
+        return voice
+
+    def test_swaps_llm_and_tts_when_refresh_returns_adapters(self):
+        adapters = types.SimpleNamespace(llm='new-llm', tts='new-tts')
+        voice = self.make(lambda: adapters)
+        voice._maybe_reload_dialogue()
+        self.assertEqual(voice.dialogue.llm, 'new-llm')
+        self.assertEqual(voice.dialogue.tts, 'new-tts')
+
+    def test_keeps_old_model_when_refresh_fails(self):
+        def boom():
+            raise RuntimeError('broken override file')
+        voice = self.make(boom)
+        voice._maybe_reload_dialogue()
+        self.assertEqual(voice.dialogue.llm, 'old-llm')
+
+    def test_noop_without_refresh_hook(self):
+        voice = self.make(None)
+        voice._maybe_reload_dialogue()
+        self.assertEqual(voice.dialogue.llm, 'old-llm')

@@ -160,11 +160,12 @@ class LocalAsr:
 class VoiceControl:
     def __init__(self, recognizer_factory, executor, fallback, execute_commands=True,
                  cue=None, ttl=6, clock=time.monotonic, recognize_speech=True,guard=updates_allowed,
-                 dialogue=None):
+                 dialogue=None, dialogue_refresh=None):
         self.factory, self.executor, self.fallback = recognizer_factory, executor, fallback
         self.execute_commands, self.cue = execute_commands, cue
         self.recognize_speech = recognize_speech
         self.dialogue = dialogue
+        self.dialogue_refresh = dialogue_refresh
         self.guard=guard
         self._recognizer = None
         self.ttl, self.clock = ttl, clock
@@ -249,6 +250,22 @@ class VoiceControl:
             return None
         return self.dialogue.handle(job[2], allowed=lambda: self.valid(job))
 
+    def _maybe_reload_dialogue(self):
+        """Studio 改了「语音回复模型」就热切换，不必重启 daemon。
+
+        配置写坏时 refresh 返回 None，继续用旧模型——语音不能因为一次坏配置整挂。
+        """
+        if self.dialogue is None or self.dialogue_refresh is None:
+            return
+        try:
+            adapters = self.dialogue_refresh()
+        except Exception as error:
+            LOG.error('voice dialogue refresh failed: %s', error)
+            return
+        if adapters is None:
+            return
+        self.dialogue.llm, self.dialogue.tts = adapters.llm, adapters.tts
+
     def _run(self):
         try:
             if self.dialogue is not None:
@@ -280,6 +297,7 @@ class VoiceControl:
             try:
                 if not self.valid(job):
                     continue
+                self._maybe_reload_dialogue()
                 if recognizer is None or not self.recognize_speech:
                     outcome = self._respond(job)
                     if outcome is not None:

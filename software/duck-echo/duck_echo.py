@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import select
 import signal
 import struct
@@ -135,6 +136,43 @@ DIALOGUE_DEFAULTS = {
     'tts_base_url': 'https://voice.mrunx.com',
 }
 
+# Studio 可以写、duck-echo 可以读的「语音回复模型」覆盖文件。
+# 放在 Studio 的状态目录里，两边同用户（radxa），不需要 root，也不需要改 sudoers。
+# 优先级：本文件 > /etc/default/duck-echo 的环境变量 > 内置默认值。
+VOICE_DIALOGUE_CONFIG = '/var/lib/microduck-studio/voice-dialogue.json'
+OVERRIDE_FIELDS = ('model', 'base_url', 'api_key', 'tts_voice')
+
+
+def dialogue_config_path(path=None, environ=None):
+    environ = os.environ if environ is None else environ
+    return Path(path or environ.get('ECHO_DIALOGUE_CONFIG') or VOICE_DIALOGUE_CONFIG)
+
+
+def dialogue_override(path=None, environ=None):
+    """读 Studio 写的覆盖配置。读不到、不是对象、字段非法都当作没配。"""
+    try:
+        raw = json.loads(dialogue_config_path(path, environ).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    values = {}
+    for name in OVERRIDE_FIELDS:
+        value = raw.get(name)
+        if isinstance(value, str) and value.strip():
+            values[name] = value.strip()[:300]
+    return values
+
+
+def dialogue_config_stamp(path=None, environ=None):
+    """配置文件指纹，用来判断要不要热切换模型。没有文件时返回 None。"""
+    target = dialogue_config_path(path, environ)
+    try:
+        info = target.stat()
+    except OSError:
+        return None
+    return (str(target), info.st_mtime_ns, info.st_size)
+
 
 def dialogue_adapters(args, environ=os.environ):
     """Assemble the remote ASR, LLM, and TTS providers for spoken dialogue.
@@ -144,8 +182,14 @@ def dialogue_adapters(args, environ=os.environ):
     offline fallback. Keys stay out of the source tree: ECHO_LLM_API_KEY and
     ECHO_TTS_API_KEY are read from /etc/default/duck-echo, and the ASR/TTS keys
     fall back to the shared platform key when not set separately.
+
+    Studio can additionally pick the reply model at runtime; that override file
+    wins over the environment so the UI does not have to rewrite root-owned
+    /etc/default/duck-echo.
     """
-    key = environ.get('ECHO_LLM_API_KEY', '').strip()
+    override = dialogue_override(environ=environ)
+    env_key = environ.get('ECHO_LLM_API_KEY', '').strip()
+    key = (override.get('api_key') or env_key).strip()
     if not key:
         raise RuntimeError(
             'remote ASR/LLM/TTS provider API contracts are not configured; '
@@ -157,15 +201,42 @@ def dialogue_adapters(args, environ=os.environ):
         asr = LocalAsr(getattr(args, 'voice_model', '/opt/duck-echo/models/vosk-model-small-cn-0.22'),
                        getattr(args, 'speech_deps', '/opt/duck-echo/asr-deps'))
     else:
-        asr = HttpAsr(asr_url, environ.get('ECHO_ASR_API_KEY') or key)
+        asr = HttpAsr(asr_url, environ.get('ECHO_ASR_API_KEY') or env_key)
     return SimpleNamespace(
         asr=asr,
-        llm=OpenAIChatLlm(environ.get('ECHO_LLM_BASE_URL') or DIALOGUE_DEFAULTS['llm_base_url'],
-                          environ.get('ECHO_LLM_MODEL') or DIALOGUE_DEFAULTS['llm_model'], key),
+        llm=OpenAIChatLlm(override.get('base_url') or environ.get('ECHO_LLM_BASE_URL')
+                          or DIALOGUE_DEFAULTS['llm_base_url'],
+                          override.get('model') or environ.get('ECHO_LLM_MODEL')
+                          or DIALOGUE_DEFAULTS['llm_model'], key),
         tts=HttpTts(environ.get('ECHO_TTS_BASE_URL') or DIALOGUE_DEFAULTS['tts_base_url'],
-                    environ.get('ECHO_TTS_API_KEY') or key,
-                    voice=environ.get('ECHO_TTS_VOICE') or None),
+                    environ.get('ECHO_TTS_API_KEY') or env_key,
+                    voice=override.get('tts_voice') or environ.get('ECHO_TTS_VOICE') or None),
     )
+
+
+def make_dialogue_refresh(args, environ=os.environ):
+    """返回一个函数：配置变了就重建适配器，没变返回 None。
+
+    语音服务每轮对话前调用它，所以 Studio 改完模型不用重启 daemon。
+    """
+    state = {'stamp': dialogue_config_stamp(environ=environ)}
+
+    def refresh():
+        stamp = dialogue_config_stamp(environ=environ)
+        if stamp == state['stamp']:
+            return None
+        state['stamp'] = stamp
+        try:
+            adapters = dialogue_adapters(args, environ)
+        except Exception as error:  # 配置写坏了就继续用旧模型，别把语音整挂
+            LOG.error('voice dialogue override rejected: %s', error)
+            return None
+        LOG.info('voice dialogue override applied: model=%s base=%s',
+                 getattr(adapters.llm, 'model', '?'),
+                 getattr(adapters.llm, 'base_url', '?'))
+        return adapters
+
+    return refresh
 
 
 def build_remote_dialogue(args, play_reply, adapters=None, intent_gateway=None):
@@ -566,7 +637,8 @@ def main(argv=None):
             lambda: MandarinRecognizer(args.voice_model, args.speech_deps),
             posture, audio.play if args.reply_mode == 'echo' else lambda pcm: None,
             execute_commands=args.voice_mode == 'actions', cue=cue,
-            recognize_speech=args.voice_mode != 'off', dialogue=dialogue)
+            recognize_speech=args.voice_mode != 'off', dialogue=dialogue,
+            dialogue_refresh=make_dialogue_refresh(args) if dialogue is not None else None)
     control_server = None
     try:
         if toggle_daemon:

@@ -282,6 +282,62 @@ class DialogueAdapterEnvTests(unittest.TestCase):
         self.assertEqual(adapters.asr._api_key, 'sk-asr')
 
 
+class DialogueOverrideTests(unittest.TestCase):
+    """Studio 写的 voice-dialogue.json 优先于 /etc/default/duck-echo 的环境变量。"""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = Path(self.directory.name) / 'voice-dialogue.json'
+        self.env = {'ECHO_LLM_API_KEY': 'sk-env', 'ECHO_DIALOGUE_CONFIG': str(self.path)}
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def write(self, payload):
+        self.path.write_text(payload if isinstance(payload, str) else repr(payload), encoding='utf-8')
+
+    def test_override_wins_over_environment(self):
+        import json
+        self.path.write_text(json.dumps({'model': 'qwen2.5:7b', 'base_url': 'https://llm.example/v1',
+                                         'tts_voice': 'zh-female'}), encoding='utf-8')
+        adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
+        self.assertEqual(adapters.llm.model, 'qwen2.5:7b')
+        self.assertEqual(adapters.llm.url, 'https://llm.example/v1/chat/completions')
+        self.assertEqual(adapters.tts.voice, 'zh-female')
+        # 没写 api_key 时仍用环境里的 key
+        self.assertEqual(adapters.llm._api_key, 'sk-env')
+
+    def test_override_can_bring_its_own_key_and_keeps_asr_on_platform_key(self):
+        import json
+        self.path.write_text(json.dumps({'model': 'm', 'api_key': 'sk-own'}), encoding='utf-8')
+        adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
+        self.assertEqual(adapters.llm._api_key, 'sk-own')
+        self.assertEqual(adapters.asr._api_key, 'sk-env')
+
+    def test_broken_file_falls_back_to_environment(self):
+        self.path.write_text('{not json', encoding='utf-8')
+        adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
+        self.assertEqual(adapters.llm.model, 'qwen3-vl:4b-instruct')
+        self.assertTrue(adapters.llm.url.endswith('/chat/completions'))
+
+    def test_non_string_fields_are_ignored(self):
+        import json
+        self.path.write_text(json.dumps({'model': 123, 'base_url': ['x']}), encoding='utf-8')
+        adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
+        self.assertEqual(adapters.llm.model, 'qwen3-vl:4b-instruct')
+
+    def test_refresh_is_noop_until_the_file_changes(self):
+        import json
+        self.path.write_text(json.dumps({'model': 'a'}), encoding='utf-8')
+        refresh = echo.make_dialogue_refresh(SimpleNamespace(), self.env)
+        self.assertIsNone(refresh())                       # 启动时的指纹，不重建
+        self.path.write_text(json.dumps({'model': 'b-longer'}), encoding='utf-8')
+        adapters = refresh()
+        self.assertIsNotNone(adapters)
+        self.assertEqual(adapters.llm.model, 'b-longer')
+        self.assertIsNone(refresh())                       # 没再变就不重建
+
+
 class TriggerModeTests(unittest.TestCase):
     def test_daemon_default_discards_unknown_pcm_and_explicit_echo_restores_replay(self):
         import continuous_audio
