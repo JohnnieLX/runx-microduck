@@ -491,8 +491,14 @@ class PadOps(DriveMixin):
             return self.motion_studio.handle(args, conn, by)
         if op == "audio":
             values = {key:value for key,value in args.items() if key != "op"}
-            if not values or set(values)-{"listening","music"} or any(type(value) is not bool for value in values.values()):
-                raise Refused("语音只支持监听和音乐两个开关")
+            if not values or set(values)-{"listening","music","volume"}:
+                raise Refused("语音只支持监听、音乐与音量")
+            for key, value in values.items():
+                if key == "volume":
+                    if type(value) is not int or not 0 <= value <= 100:
+                        raise Refused("音量必须是 0–100 的整数")
+                elif type(value) is not bool:
+                    raise Refused("监听和音乐开关必须为布尔值")
             if conn is None or conn in self._gone or conn in self._closed:
                 raise Refused("请先回到手柄遥控区操作语音")
             if self.audio is None:

@@ -16,7 +16,7 @@ def _number(value, lo, hi):
 
 
 def validate_status(value):
-    if not isinstance(value, dict) or set(value)-{'listening','music','rhythm','error','runtime_root','voice_ready','last'}:
+    if not isinstance(value, dict) or set(value)-{'listening','music','volume','rhythm','error','runtime_root','voice_ready','last'}:
         raise ValueError('invalid audio status fields')
     if 'voice_ready' in value and type(value['voice_ready']) is not bool:
         raise ValueError('invalid voice readiness')
@@ -24,6 +24,9 @@ def validate_status(value):
         raise ValueError('invalid voice runtime')
     if type(value.get('listening')) is not bool or type(value.get('music')) is not bool:
         raise ValueError('invalid audio switches')
+    volume = value.get('volume')
+    if volume is not None and (type(volume) is not int or not 0 <= volume <= 100):
+        raise ValueError('invalid audio volume')
     rhythm = value.get('rhythm')
     if not isinstance(rhythm, dict) or set(rhythm)-{'bpm','confidence','feel','last_beat','age','level'}:
         raise ValueError('invalid rhythm status')
@@ -104,8 +107,14 @@ class AudioClient:
             raise
 
     def set(self, **switches):
-        if not switches or set(switches)-{'listening','music'} or any(type(v) is not bool for v in switches.values()):
-            raise ValueError('监听和音乐开关必须为布尔值')
+        if not switches or set(switches)-{'listening','music','volume'}:
+            raise ValueError('语音设置只支持监听、音乐与音量')
+        for key, value in switches.items():
+            if key == 'volume':
+                if type(value) is not int or not 0 <= value <= 100:
+                    raise ValueError('音量必须是 0–100 的整数')
+            elif type(value) is not bool:
+                raise ValueError('监听和音乐开关必须为布尔值')
         return self._call({'method':'set',**switches})
 
     def snapshot(self):

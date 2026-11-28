@@ -66,6 +66,20 @@ class ClientTests(unittest.TestCase):
             self.client.set(music=True)
         self.assertFalse(self.client.snapshot()['available'])
 
+    def test_volume_is_validated_and_forwarded(self):
+        seen = []
+        self.client.request = lambda message: (seen.append(message) or
+            {'ok': True, 'status': {**self.state, 'volume': message.get('volume', 60)}})
+        self.client.set(volume=45)
+        self.client.set(listening=True, volume=0)
+        self.assertEqual([m.get('volume') for m in seen], [45, 0])
+        for bad in (101, -1, '50', 50.5, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.client.set(volume=bad)
+        with self.assertRaises(ValueError):
+            audio.validate_status({**self.state, 'volume': 120})
+        self.assertEqual(audio.validate_status({**self.state, 'volume': 30})['volume'], 30)
+
 
 class RhythmTests(unittest.TestCase):
     def setUp(self):

@@ -10,6 +10,8 @@ export function AudioInteraction({ pad, link, activity }) {
   const [active, setActive] = useState(activity.active);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
+  // 拖动时用本地值，别让 1 秒一次的状态刷新把滑块拽回去
+  const [dragging, setDragging] = useState(null);
   const alive = useRef(false), busy = useRef(false);
   useEffect(() => {
     alive.current = true;
@@ -41,6 +43,18 @@ export function AudioInteraction({ pad, link, activity }) {
         ${status?.listening ? '关闭监听' : '开启监听'}</button>
       <button type="button" class="btn-light" data-audio="music" disabled=${!ready || !status?.available}
         onClick=${() => change({music:!status?.music})}>${status?.music ? '退出音乐模式' : '听音乐'}</button>
+    </div>
+    <div class="motion-toolbar" data-audio-volume>
+      <label style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
+        <span style="font-size:13px;white-space:nowrap">喇叭音量</span>
+        <input type="range" min="0" max="100" step="5" aria-label="喇叭音量"
+               value=${dragging ?? status?.volume ?? 60}
+               disabled=${!ready || !status?.available}
+               onInput=${e => setDragging(Number(e.currentTarget.value))}
+               onChange=${e => { const v = Number(e.currentTarget.value); change({volume:v}).finally(() => setDragging(null)); }}
+               style="flex:1;max-width:220px;min-width:80px" />
+        <span data-audio-volume-value style="font-size:13px;min-width:2.8em;text-align:right">${dragging ?? status?.volume ?? '—'}${(dragging ?? status?.volume) !== null && (dragging ?? status?.volume) !== undefined ? '%' : ''}</span>
+      </label>
     </div>
     ${error || status?.error ? html`<p class="motion-error" role="alert">${error || status.error}</p>` : null}
     ${!status?.available ? html`<p class="pd-small-p">${status?.why || '等待语音服务连接'}</p>` : null}
