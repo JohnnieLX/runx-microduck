@@ -65,26 +65,59 @@ NEW_MAIN = """if __name__=='__main__':
     # Runx: 换版本树后 Studio 要 5–10 秒才监听 8000，一探即判必然误回滚。
     try: wait_healthy(30)"""
 
+# /run 是 tmpfs，每次开机都清空；基线不在就永远报 "identities ... not recorded"，
+# 重启后的第一次升级必然被健康门回滚。改成缺基线时把当前身份记下来，之后再比对。
+OLD_BASE = """    baseline=read_json('/run/microduck-updater/protected-services.json')
+    if not baseline or identities()!=baseline: raise RuntimeError('robotd/padd process identities changed or were not recorded')"""
+NEW_BASE = """    baseline=read_json('/run/microduck-updater/protected-services.json')
+    current_ident=identities()
+    if not baseline:
+        # Runx: 开机后 /run 被清空，先把当前身份立为基线，后续检查才有对比物。
+        try:
+            path=Path('/run/microduck-updater/protected-services.json')
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(json.dumps(current_ident,sort_keys=True),encoding='utf-8')
+            baseline=current_ident
+        except OSError:
+            baseline=None
+    if not baseline or current_ident!=baseline: raise RuntimeError('robotd/padd process identities changed or were not recorded')"""
+
 
 def main():
     path = Path(sys.argv[1] if len(sys.argv) > 1 else '/usr/local/lib/microduck-updater/health.py')
     source = path.read_text(encoding='utf-8')
-    if MARK in source:
+    original = source
+    # 每项补丁自带幂等标记：老镜像可能只有前两项，新镜像三项都要打。
+    transforms = (
+        ('audio-mode', 'local_speech=_local_speech_required()', OLD_AUDIO, NEW_AUDIO),
+        ('wait-window', 'wait_healthy(30)', OLD_MAIN, NEW_MAIN),
+        ('identity-baseline', 'current_ident=identities()', OLD_BASE, NEW_BASE),
+    )
+    applied, skipped, missing = [], [], []
+    for label, marker, old, new in transforms:
+        if marker in source:
+            skipped.append(label)
+        elif source.count(old) == 1:
+            source = source.replace(old, new, 1)
+            applied.append(label)
+        else:
+            missing.append(label)
+
+    if 'audio-mode' in applied:
+        if source.count('def healthy():') != 1:
+            print('✗ healthy() 定义不唯一，拒绝改动', file=sys.stderr)
+            return 2
+        source = source.replace('def healthy():', HELPER, 1)
+
+    if missing:
+        print('✗ 找不到唯一的片段：' + ', '.join(missing) + '（上游结构变了？）', file=sys.stderr)
+        return 2
+    if not applied:
         print('already-patched')
         return 0
-    for old, new, label in ((OLD_AUDIO, NEW_AUDIO, 'audio-mode'),
-                            (OLD_MAIN, NEW_MAIN, 'wait-window')):
-        if source.count(old) != 1:
-            print(f'✗ 找不到唯一的 {label} 片段，拒绝改动（上游结构变了？）', file=sys.stderr)
-            return 2
-        source = source.replace(old, new, 1)
-    if source.count('def healthy():') != 1:
-        print('✗ healthy() 定义不唯一，拒绝改动', file=sys.stderr)
-        return 2
-    source = source.replace('def healthy():', HELPER, 1)
-    path.with_suffix('.py.bak').write_text(path.read_text(encoding='utf-8'), encoding='utf-8')
+    path.with_suffix('.py.bak').write_text(original, encoding='utf-8')
     path.write_text(source, encoding='utf-8')
-    print('patched')
+    print('patched: ' + ','.join(applied) + ('（跳过 ' + ','.join(skipped) + '）' if skipped else ''))
     return 0
 
 

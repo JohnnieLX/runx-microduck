@@ -28,7 +28,7 @@ scp -q "$HERE/health_patch.py" "$USER_NAME@$HOST:/tmp/health_patch.py" || exit 4
 RESULT="$(rsudo "python3 /tmp/health_patch.py $TARGET" | tail -1)"
 case "$RESULT" in
   already-patched) echo "✓ 已是打过补丁的版本，未改动" ;;
-  patched)         echo "✓ 补丁已应用，备份在 $TARGET.bak" ;;
+  patched*)        echo "✓ 补丁已应用：${RESULT#patched}，备份在 $TARGET.bak" ;;
   *) echo "✗ 打补丁失败：$RESULT" >&2; exit 5 ;;
 esac
 
