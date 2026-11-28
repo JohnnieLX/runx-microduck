@@ -15,7 +15,8 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 REF="our-fork"
-STUDIO_REF="origin/master"
+STUDIO_REF="studio-runx"
+STUDIO_EXPLICIT=0
 VERSION=""
 FETCH=1
 KEY="${RUNX_SIGNING_KEY:-$HOME/RunxProject/keys/microduck/runx-signing.key}"
@@ -25,7 +26,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
-    --studio-ref) STUDIO_REF="$2"; shift 2 ;;
+    --studio-ref) STUDIO_REF="$2"; STUDIO_EXPLICIT=1; shift 2 ;;
     --skip-fetch) FETCH=0; shift ;;
     -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
@@ -37,6 +38,15 @@ done
 chmod 600 "$KEY" 2>/dev/null || true
 
 cd "$REPO"
+
+# Studio 走我们自己的定制分支；没有这个分支（比如在新克隆上）就回落到上游。
+if ! git rev-parse --verify --quiet "$STUDIO_REF" >/dev/null; then
+  if [ "$STUDIO_EXPLICIT" = 1 ]; then
+    echo "✗ 找不到 Studio ref: $STUDIO_REF" >&2; exit 2
+  fi
+  echo "! 没有 studio-runx，Studio 回落到 origin/master"
+  STUDIO_REF="origin/master"
+fi
 
 if [ "$FETCH" = 1 ]; then
   echo "1/5 拉取上游"

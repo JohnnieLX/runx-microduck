@@ -41,8 +41,17 @@ ssh radxa@duck 'sudo python3 /tmp/engine_call.py update.rollback component=softw
 `~/RunxProject/keys/microduck/runx-signing.key`，**不进仓库、不上板**，必须离线备份。
 丢了就签不出能被自己板子接受的包。
 
-**3. 双源冻结。**
-Studio 跟上游走（`--studio-ref origin/master`），duck-echo 跟我们的分支走（`--ref our-fork`）。
+**3. 双源冻结：Studio 在 `studio-runx`，duck-echo 在 `our-fork`。**
+
+| 分支 | 放什么 | 怎么跟上游 |
+|---|---|---|
+| `our-fork` | duck-echo、updater 工具链、文档 | 定期 `git merge origin/master` |
+| `studio-runx` | Studio 的全部定制（基于官方 master） | `git merge origin/master` 只影响 Studio 内部，不碰 `our-fork` |
+
+把 Studio 单独放一条分支，是为了不再重演「Studio 移出仓库 → 每次同步 43 个 modify/delete」。
+`release.sh` 默认 `--studio-ref studio-runx`；分支不存在时回落到 `origin/master` 并提示，
+显式传了不存在的 ref 则直接报错。
+
 两个 revision 不同时，`suite-version.json` 会多记一个 `studio_revision`，provenance 可查。
 
 ## 刷机后必做
