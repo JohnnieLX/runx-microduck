@@ -2,12 +2,40 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
+import subprocess
 import threading
 
 MAX_REQUEST = 8192
 DEFAULT_SOCKET = '/run/duck-echo/control.sock'
+# 喇叭音量走 AIC3104 的 PCM 混音器；radxa 在 audio 组，普通用户即可改。
+CARD = 'aic3104'
+MIXER = 'PCM'
+AMIXER = '/usr/bin/amixer'
+
+
+def read_volume():
+    """当前播放音量百分比；读不到返回 None。"""
+    try:
+        out = subprocess.run([AMIXER, '-c', CARD, 'sget', MIXER], capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r'\[(\d+)%\]', out)
+    return int(found.group(1)) if found else None
+
+
+def apply_volume(percent):
+    """设置播放音量（0–100），返回是否成功。alsa-restore 会随系统保存。"""
+    percent = max(0, min(100, int(percent)))
+    try:
+        done = subprocess.run([AMIXER, '-c', CARD, 'sset', MIXER, '%d%%' % percent],
+                              capture_output=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
 RUNTIME_ROOT = str(Path(__file__).resolve().parent.parent)
 
 
@@ -24,6 +52,7 @@ class AudioControl:
     def __init__(self, audio, feel):
         self.audio, self.feel = audio, feel
         self.lock = threading.RLock()
+        self.volume = read_volume()
 
     def status(self):
         voice = getattr(self.audio,'voice',None)
@@ -42,6 +71,7 @@ class AudioControl:
             except Exception:
                 last = None
         return {'listening': bool(self.audio.active), 'music': bool(self.audio.music_mode),
+                'volume': self.volume,
                 'runtime_root':RUNTIME_ROOT,'voice_ready':voice_ready,
                 'rhythm': self.feel.snapshot(), 'error': str(error)[:240] if error else None,
                 'last': last}
@@ -53,10 +83,24 @@ class AudioControl:
             method = request.get('method')
             if method == 'status' and set(request) == {'method'}:
                 return {'ok': True, 'status': self.status()}
-            if (method != 'set' or not {'listening', 'music'} & set(request) or
-                    not set(request) <= {'method', 'listening', 'music'} or
-                    any(type(value) is not bool for key, value in request.items() if key != 'method')):
-                return {'ok': False, 'error': 'allowed methods are status and set with boolean listening/music'}
+            if (method != 'set' or not {'listening', 'music', 'volume'} & set(request)
+                    or not set(request) <= {'method', 'listening', 'music', 'volume'}):
+                return {'ok': False, 'error': 'allowed methods are status and set with listening/music/volume'}
+            for key, value in request.items():
+                if key == 'method':
+                    continue
+                if key == 'volume':
+                    if type(value) is not int or not 0 <= value <= 100:
+                        return {'ok': False, 'error': 'volume must be an integer 0..100'}
+                elif type(value) is not bool:
+                    return {'ok': False, 'error': 'allowed methods are status and set with listening/music/volume'}
+            if 'volume' in request:
+                if apply_volume(request['volume']):
+                    self.volume = request['volume']
+                else:
+                    return {'ok': False, 'error': 'cannot set speaker volume'}
+                if set(request) == {'method', 'volume'}:
+                    return {'ok': True, 'status': self.status()}
             if request.get('listening') is False and request.get('music') is True:
                 return {'ok': False, 'error': 'music requires listening'}
             if request.get('listening') is False:

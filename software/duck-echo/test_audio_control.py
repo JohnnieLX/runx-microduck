@@ -24,16 +24,44 @@ class ProtocolTests(unittest.TestCase):
             def set_music(self, enabled): self.music_mode = enabled
         self.audio = Audio()
         self.feel = SimpleNamespace(snapshot=lambda: {'bpm': None, 'confidence': 0, 'feel': 'unknown'})
+        self.calls = []
+        # 单元测试不碰真实声卡：读回固定值，写入只记录
+        control.read_volume = lambda: 60
+        control.apply_volume = lambda percent: self.calls.append(percent) or True
         self.hub = control.AudioControl(self.audio, self.feel)
 
     def test_starts_off_and_only_reports_bounded_public_state(self):
         status = self.hub.request({'method': 'status'})
         self.assertEqual(set(status['status']),
-                         {'listening', 'music', 'rhythm', 'error', 'runtime_root', 'voice_ready', 'last'})
+                         {'listening', 'music', 'volume', 'rhythm', 'error', 'runtime_root',
+                          'voice_ready', 'last'})
         self.assertFalse(status['status']['listening'])
         self.assertFalse(status['status']['voice_ready'])
         # 还没听过任何话：last 是空的，而不是一个空壳对象
         self.assertIsNone(status['status']['last'])
+
+    def test_volume_can_be_set_alone_or_with_switches(self):
+        reply = self.hub.request({'method': 'set', 'volume': 35})
+        self.assertTrue(reply['ok'])
+        self.assertEqual(reply['status']['volume'], 35)
+        self.assertEqual(self.calls, [35])
+        reply = self.hub.request({'method': 'set', 'listening': True, 'volume': 80})
+        self.assertTrue(reply['ok'])
+        self.assertEqual(self.calls, [35, 80])
+        self.assertTrue(reply['status']['listening'])
+
+    def test_volume_out_of_range_and_wrong_types_are_rejected(self):
+        for bad in (101, -1, '50', True, 50.5, None):
+            with self.subTest(bad=bad):
+                reply = self.hub.request({'method': 'set', 'volume': bad})
+                self.assertFalse(reply['ok'])
+        self.assertEqual(self.calls, [])
+
+    def test_failed_volume_write_keeps_previous_value(self):
+        control.apply_volume = lambda percent: False
+        reply = self.hub.request({'method': 'set', 'volume': 10})
+        self.assertFalse(reply['ok'])
+        self.assertEqual(self.hub.status()['volume'], 60)
 
     def test_last_command_is_reported_from_voice_without_transcript(self):
         class Voice:
