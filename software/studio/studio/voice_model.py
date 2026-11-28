@@ -10,6 +10,8 @@
 import ipaddress
 import json
 import os
+import urllib.parse
+import urllib.request
 from pathlib import Path
 import tempfile
 
@@ -75,7 +77,7 @@ def _settings(body):
     return clean
 
 
-def _env():
+def _env_values():
     """读 root 的默认配置文件；读不到就当作没有——不因为权限问题让页面报错。"""
     values = {}
     try:
@@ -87,6 +89,11 @@ def _env():
             values[key.strip()] = value.strip().strip('"').strip("'")
     except OSError:
         return {}
+    return values
+
+
+def _env():
+    values = _env_values()
     return {'model': values.get('ECHO_LLM_MODEL') or '',
             'base_url': values.get('ECHO_LLM_BASE_URL') or '',
             'tts_base_url': values.get('ECHO_TTS_BASE_URL') or '',
@@ -121,6 +128,37 @@ class VoiceModel:
                      'asr_base_url': studio['asr_base_url'] or env.get('asr_base_url', ''),
                      'source': 'studio' if studio['model'] else 'system'}
         return {'studio': studio, 'system': env, 'effective': effective}
+
+    def voices(self):
+        """鸭子实际用的 /tts 服务支持哪些音色；取不到就返回空表，页面回落到手填。"""
+        current, env = self.read(), _env_values()
+        base = (current.get('tts_base_url') or env.get('ECHO_TTS_BASE_URL') or '').strip().rstrip('/')
+        if not base:
+            return {'voices': [], 'base_url': '', 'error': 'unset'}
+        if not base.lower().startswith(('http://', 'https://')):
+            return {'voices': [], 'base_url': base, 'error': 'invalid'}
+        if base.lower().startswith('http://') and not _private_or_loopback(base):
+            return {'voices': [], 'base_url': base, 'error': 'insecure'}
+        key = (current.get('tts_api_key') or env.get('ECHO_TTS_API_KEY')
+               or env.get('ECHO_LLM_API_KEY') or '')
+        request = urllib.request.Request(base + '/voices', headers={'Accept': 'application/json'})
+        if key:
+            request.add_header('Authorization', 'Bearer ' + key)
+        try:
+            with urllib.request.urlopen(request, timeout=6) as response:
+                raw = response.read(65536)
+        except Exception:
+            return {'voices': [], 'base_url': base, 'error': 'unreachable'}
+        try:
+            rows = json.loads(raw).get('voices')
+        except (ValueError, AttributeError):
+            rows = None
+        voices = []
+        for row in rows or []:
+            if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'].strip():
+                desc = row.get('desc') if isinstance(row.get('desc'), str) else ''
+                voices.append({'id': row['id'].strip()[:80], 'desc': desc[:120]})
+        return {'voices': voices[:64], 'base_url': base}
 
     def save(self, settings):
         clean = _settings(settings)

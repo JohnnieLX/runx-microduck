@@ -8,6 +8,7 @@ export function TtsSettings({ api }) {
   const [query,setQuery]=useState('');
   const [provider,setProvider]=useState('volcano_agent_plan');
   const [baseUrl,setBaseUrl]=useState('');
+  const [voiceList,setVoiceList]=useState([]);
   const [preview,setPreview]=useState(null);
   useEffect(()=>{
     let live=true, loading=false;
@@ -15,6 +16,9 @@ export function TtsSettings({ api }) {
       if(loading)return;loading=true;
       try {const r=await api('/api/ai',{op:'tts_get'},5000);
         if(live&&r.ok){setData(old=>{if(!old){setSpeaker(r.tts.speaker);setEnabled(r.tts.enabled);setProvider(r.tts.provider||'volcano_agent_plan');setBaseUrl(r.tts.base_url||'');}return r.tts;});}
+        if(live&&r.ok&&r.tts?.provider==='custom'&&!voiceList.length){
+          try{const v=await api('/api/ai',{op:'tts_voices'},12000);if(live&&v.ok)setVoiceList(v.voices?.voices||[]);}catch{}
+        }
         else if(live&&!r.ok)setError(r.error||'语音设置读取失败');
       } catch {if(live)setError('语音状态连接失败');} finally {loading=false;}
     };
@@ -63,7 +67,10 @@ export function TtsSettings({ api }) {
         ${!filtered.some(v=>v.id===speaker)?html`<option value=${speaker}>${voices.find(v=>v.id===speaker)?.name||speaker}（当前）</option>`:null}
         ${filtered.map(v=>html`<option key=${v.id} value=${v.id}>${v.name} · ${v.category} · ${v.language}</option>`)}
       </select></label>`}
-      <label>音色 ID<input aria-label="音色 ID" value=${speaker} maxlength="160" onInput=${e=>setSpeaker(e.target.value)} /></label>
+      <label>音色 ID${custom&&voiceList.length?html`<select aria-label="音色 ID" value=${speaker} onChange=${e=>setSpeaker(e.target.value)}>
+        ${!voiceList.some(v=>v.id===speaker)?html`<option value=${speaker}>${speaker}（不在列表）</option>`:null}
+        ${voiceList.map(v=>html`<option key=${v.id} value=${v.id}>${v.id}${v.desc?' — '+v.desc:''}</option>`)}
+      </select>`:html`<input aria-label="音色 ID" value=${speaker} maxlength="160" onInput=${e=>setSpeaker(e.target.value)} />`}</label>
       <label class="ai-check"><input type="checkbox" checked=${enabled} onChange=${e=>setEnabled(e.target.checked)} />自动朗读 AI 回复</label>
       <div class="ai-actions"><button class="btn primary" type="button" disabled=${!dirty} onClick=${()=>run('tts_save')}>保存语音设置</button>
       <button class="btn" type="button" disabled=${dirty||!keyReady||active} onClick=${()=>run('tts_test')}>鸭子试听</button>

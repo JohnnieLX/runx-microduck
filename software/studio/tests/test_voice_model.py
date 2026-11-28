@@ -81,6 +81,33 @@ class VoiceModelTests(unittest.TestCase):
         view = self.service.save({'model': 'model-x', 'asr_base_url': 'local'})
         self.assertEqual(view['effective']['asr_base_url'], 'local')
 
+    def test_voice_list_reads_the_effective_tts_service(self):
+        import http.server, threading
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_GET(self):
+                body = '{"voices":[{"id":"xiaobei","desc":"活泼"}]}'.encode('utf-8')
+                self.send_response(200); self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length', str(len(body))); self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            self.defaults.write_text('ECHO_TTS_BASE_URL=http://127.0.0.1:%d\n'
+                                     'ECHO_LLM_API_KEY=sk-system\n' % server.server_address[1],
+                                     encoding='utf-8')
+            result = self.service.voices()
+            self.assertEqual(result['voices'], [{'id': 'xiaobei', 'desc': '活泼'}])
+        finally:
+            server.shutdown(); server.server_close()
+
+    def test_voice_list_reports_unreachable_without_raising(self):
+        self.defaults.write_text('ECHO_TTS_BASE_URL=http://127.0.0.1:1\n', encoding='utf-8')
+        result = self.service.voices()
+        self.assertEqual(result['voices'], [])
+        self.assertEqual(result['error'], 'unreachable')
+
     def test_model_is_required(self):
         with self.assertRaises(AiError) as caught:
             self.service.save({'base_url': 'https://llm.example/v1'})
@@ -108,7 +135,8 @@ class VoiceModelTests(unittest.TestCase):
     def test_missing_defaults_file_does_not_raise(self):
         self.defaults.unlink()
         view = self.service.view()
-        self.assertEqual(view['system'], {})
+        self.assertEqual(view['system']['model'], '')
+        self.assertFalse(view['system']['has_key'])
         self.assertEqual(view['effective']['model'], '')
 
 

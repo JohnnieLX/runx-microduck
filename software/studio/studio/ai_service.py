@@ -67,6 +67,11 @@ class AiService:
             return {'voice':await asyncio.to_thread(self.voice.save, body['settings'])}
         if op == 'voice_clear' and set(body) == {'op'}:
             return {'voice':await asyncio.to_thread(self.voice.clear)}
+        # 音色下拉：朗读页取自建服务，语音模型页取鸭子实际在用的 /tts
+        if op == 'tts_voices' and set(body) == {'op'}:
+            return {'voices':await asyncio.to_thread(self.tts.voices)}
+        if op == 'voice_voices' and set(body) == {'op'}:
+            return {'voicelist':await asyncio.to_thread(self.voice.voices)}
         fields = {'save' :{'op','connection'}, 'select':{'op','id'}, 'delete':{'op','id'},
                   'test':{'op','id','revision'}, 'chat':{'op','id','revision','messages'}}
         allow_camera = body.get('allow_camera', False)

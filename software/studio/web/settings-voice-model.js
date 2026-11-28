@@ -8,6 +8,7 @@ export function VoiceModelSettings({ api }) {
   const [key, setKey] = useState(''), [voice, setVoice] = useState('');
   const [ttsUrl, setTtsUrl] = useState(''), [ttsKey, setTtsKey] = useState('');
   const [asrUrl, setAsrUrl] = useState(''), [asrKey, setAsrKey] = useState('');
+  const [voices, setVoices] = useState([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
 
   const apply = (voiceData) => {
@@ -27,6 +28,10 @@ export function VoiceModelSettings({ api }) {
         if (!live) return;
         if (response.ok) apply(response.voice);
         else setError(response.error || '语音模型设置读取失败');
+        try {
+          const list = await api('/api/ai', { op: 'voice_voices' }, 12000);
+          if (live && list.ok) setVoices(list.voicelist?.voices || []);
+        } catch { /* 取不到就回落到手填 */ }
       } catch {
         if (live) setError('语音模型设置连接失败');
       }

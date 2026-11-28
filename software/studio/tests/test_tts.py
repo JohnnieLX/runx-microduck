@@ -210,6 +210,27 @@ class CustomTtsTests(unittest.TestCase):
         self.assertEqual(result['mime'], 'audio/wav')
         self.assertEqual(base64.b64decode(result['data'])[:4], b'RIFF')
 
+    def test_voice_list_comes_from_the_custom_service(self):
+        original = self.server.RequestHandlerClass
+        class WithVoices(original):
+            def do_GET(self):
+                if self.path.startswith('/voices'):
+                    body = b'{"voices":[{"id":"default","desc":"a"},{"id":"yunjian","desc":"b"}]}'
+                    self.send_response(200); self.send_header('Content-Type','application/json')
+                    self.send_header('Content-Length', str(len(body))); self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404); self.end_headers()
+        self.server.RequestHandlerClass = WithVoices
+        self.save()
+        rows = self.service.voices()
+        self.assertEqual([row['id'] for row in rows['voices']], ['default', 'yunjian'])
+
+    def test_voice_list_is_empty_for_volcano(self):
+        self.service.save({'enabled': False, 'speaker': 'zh_female_vv_uranus_bigtts',
+                           'api_key': 'k', 'clear_key': False, 'provider': 'volcano', 'base_url': ''})
+        self.assertEqual(self.service.voices()['voices'], [])
+
     def test_long_text_is_split_for_the_custom_contract(self):
         from studio.tts import _chunks
         text = '这是一个句子。' * 400

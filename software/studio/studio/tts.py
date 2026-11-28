@@ -71,6 +71,43 @@ def _sample_rate(value):
     return rate if 8000 <= rate <= 48000 else 22050
 
 
+def _get_custom(url, api_key, timeout):
+    parsed = urllib.parse.urlsplit(url)
+    factory = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    connection = factory(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        path = parsed.path or '/'
+        if parsed.query:
+            path += '?' + parsed.query
+        headers = {'Accept': 'application/json'}
+        if api_key:
+            headers['Authorization'] = 'Bearer ' + api_key
+        connection.request('GET', path, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read(65536)
+    finally:
+        connection.close()
+
+
+def _voice_rows(body):
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    rows = data.get('voices') if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        voice = row.get('id')
+        if isinstance(voice, str) and voice.strip():
+            desc = row.get('desc') if isinstance(row.get('desc'), str) else ''
+            out.append({'id': voice.strip()[:80], 'desc': desc[:120]})
+    return out[:64]
+
+
 def _post_custom(url, payload, api_key, timeout):
     """POST 到自建 /tts，返回 (status, headers, body)。body 读取有上限。"""
     parsed = urllib.parse.urlsplit(url)
@@ -296,6 +333,20 @@ class TtsService:
                 with self.lock:
                     self.preview_busy = False
 
+
+    def voices(self):
+        """自建服务的音色表；火山两家用前端内置目录，这里返回空。"""
+        with self.lock:
+            config = self._read()
+        if config['provider'] != CUSTOM:
+            return {'voices': [], 'provider': config['provider']}
+        try:
+            status, _, body = _get_custom(config['base_url'] + '/voices', config['api_key'], 6)
+            if status != 200:
+                return {'voices': [], 'provider': CUSTOM, 'error': f'HTTP {status}'}
+            return {'voices': _voice_rows(body), 'provider': CUSTOM}
+        except Exception:
+            return {'voices': [], 'provider': CUSTOM, 'error': 'unreachable'}
 
     def _preview_custom(self, config):
         try:
