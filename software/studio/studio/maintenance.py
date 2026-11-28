@@ -64,9 +64,15 @@ def make_handler(auth, origin_ok, readiness):
                 except (ValueError, RecursionError):
                     return error('请求须为 JSON 对象', 400)
                 op = body.get('op') if isinstance(body, dict) else None
-                if op not in ('preview', 'restore', 'shutdown'):
+                if op not in ('preview', 'restore', 'shutdown', 'shutdown-board'):
                     return error('操作不支持', 400)
-                if op in ('restore', 'shutdown'):
+                if op == 'shutdown-board':
+                    # 只关单板：刻意跳过 readiness 与「卸力确认」两道门，供
+                    # 「刚上电、主程序没起来、舵机没上电」时也能正常关机。
+                    # 风险由操作者在页面上确认承担，helper 仍会尽力 stop/relax。
+                    if body.get('confirmed') is not True:
+                        return error('请先确认操作', 400)
+                elif op in ('restore', 'shutdown'):
                     if body.get('confirmed') is not True:
                         return error('请先确认操作', 400)
                     state = readiness()

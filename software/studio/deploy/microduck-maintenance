@@ -356,9 +356,37 @@ def main():
             schedule('poweroff-if-relaxed')
         print(json.dumps({'ok': True, 'scheduled': True}))
         return
-    if op in ('poweroff-if-relaxed', 'restart-if-relaxed', 'restart-tof-if-relaxed'):
+    if op == 'shutdown-board':
+        # 只关单板：不把「卸力确认」当门槛。刚刚只上电、主程序没起来、或者舵机没上电时，
+        # 上面那条 shutdown 会一直等到超时，网页就只能干瞪眼。这里能停就停、能卸就卸，
+        # 卸没卸成都照关，并把实际结果回给页面，由操作者自己承担风险。
+        relaxed = False
+        with device_lock():
+            for method in ('robot.stop', 'robot.relax'):
+                try:
+                    rpc(method)
+                except Exception:
+                    pass
+            try:
+                deadline = time.monotonic() + 2
+                while not off():
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(.1)
+                else:
+                    relaxed = True
+            except Exception:
+                relaxed = False
+            schedule('poweroff-anyway')
+        print(json.dumps({'ok': True, 'scheduled': True, 'relaxed': relaxed}))
+        return
+    if op in ('poweroff-if-relaxed', 'restart-if-relaxed', 'restart-tof-if-relaxed', 'poweroff-anyway'):
         # Invoked by systemd only. The sudoers grant excludes these internal operations.
         with device_lock():
+            if op == 'poweroff-anyway':
+                os.sync()
+                system_command('systemctl', '--no-block', 'poweroff')
+                return
             if op == 'poweroff-if-relaxed':
                 os.sync()
             require_off()

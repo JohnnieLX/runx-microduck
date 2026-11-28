@@ -65,6 +65,16 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code,200)
             run.assert_called_once_with('shutdown',None)
 
+    async def test_shutdown_board_skips_readiness_but_still_needs_confirmation(self):
+        with mock.patch('studio.maintenance.run',return_value=b'{"ok":true,"scheduled":true,"relaxed":false}') as run:
+            response=await self.call({'op':'shutdown-board','confirmed':True},ready=False)
+            self.assertEqual(response.status_code,200)
+            run.assert_called_once_with('shutdown-board',None)
+        with mock.patch('studio.maintenance.run') as run:
+            response=await self.call({'op':'shutdown-board'},ready=False)
+            self.assertEqual(response.status_code,400)
+            run.assert_not_called()
+
 
 class ArchiveTest(unittest.TestCase):
     def setUp(self):
@@ -212,3 +222,53 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(existing.read_bytes(),b'{"new":true}')
             self.assertIn('--on-active=4s',queue.call_args.args)
             self.assertEqual(queue.call_args.args[-1],'restart-if-relaxed')
+
+
+class ShutdownBoardHelperTests(unittest.TestCase):
+    """只关单板：不把「卸力确认」当门槛，但仍尽力 stop/relax。"""
+
+    def setUp(self):
+        path=Path(__file__).resolve().parents[1]/'deploy/microduck-maintenance'
+        loader=importlib.machinery.SourceFileLoader('maintenance_board_test',str(path))
+        spec=importlib.util.spec_from_loader(loader.name,loader)
+        self.helper=importlib.util.module_from_spec(spec);loader.exec_module(self.helper)
+
+    def run_helper(self, op, *, reachable, relaxed):
+        import sys as _sys
+        printed, calls = io.StringIO(), []
+        def rpc(method):
+            calls.append(method)
+            if not reachable:
+                raise ValueError('主程序未接受维护请求')
+            return {}
+        with mock.patch.object(self.helper,'device_lock',nullcontext), \
+             mock.patch.object(self.helper,'rpc',side_effect=rpc), \
+             mock.patch.object(self.helper,'off',return_value=relaxed), \
+             mock.patch.object(self.helper,'schedule',side_effect=calls.append), \
+             mock.patch.object(_sys,'argv',['helper',op]), \
+             mock.patch('sys.stdout',printed):
+            self.helper.main()
+        return json.loads(printed.getvalue()), calls
+
+    def test_board_shutdown_still_schedules_when_robotd_is_down(self):
+        payload, calls = self.run_helper('shutdown-board', reachable=False, relaxed=False)
+        self.assertTrue(payload['ok'])
+        self.assertFalse(payload['relaxed'])
+        self.assertEqual(calls[-1], 'poweroff-anyway')
+        self.assertNotIn('poweroff-if-relaxed', calls)
+
+    def test_board_shutdown_reports_confirmed_relax(self):
+        payload, calls = self.run_helper('shutdown-board', reachable=True, relaxed=True)
+        self.assertTrue(payload['relaxed'])
+        self.assertEqual(calls[-1], 'poweroff-anyway')
+
+    def test_poweroff_anyway_does_not_require_relax(self):
+        import sys as _sys
+        with mock.patch.object(self.helper,'device_lock',nullcontext), \
+             mock.patch.object(self.helper,'require_off',side_effect=AssertionError('must not be called')), \
+             mock.patch.object(self.helper.os,'sync') as sync, \
+             mock.patch.object(self.helper,'system_command') as command, \
+             mock.patch.object(_sys,'argv',['helper','poweroff-anyway']):
+            self.helper.main()
+        sync.assert_called_once()
+        command.assert_called_once_with('systemctl','--no-block','poweroff')

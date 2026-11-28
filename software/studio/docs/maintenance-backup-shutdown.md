@@ -2,6 +2,19 @@
 
 桌面版从「设置」、手机版从「更多」进入「关机与备份」。两版顶栏也可以安全关机。请先设置网页登录密码并登录。私密备份下载和所有维护操作均核对实际登录会话。上传和关机还校验请求来源及 CSRF 令牌。
 
+## 两个关机按钮
+
+| 按钮 | 行为 | 什么时候用 |
+|---|---|---|
+| 鸭子安全关机 | 停策略、卸力，**等主程序确认扭矩已关**才安排关机；8 秒内没确认就报「卸力未确认，尚未安排关机」 | 正常运行中的鸭子 |
+| 仅关闭单板 | 尽力 stop/relax，但**不把卸力确认当门槛**，直接安排关机；页面会告诉你实际有没有确认到卸力 | 刚给板子上电、主程序没起来、舵机没上电，或者要维护系统时 |
+
+「仅关闭单板」跳过两道门（页面 readiness 与助手的卸力确认），风险由操作者承担：舵机若仍受力，
+断电瞬间鸭子会直接塌下去。能扶稳就用第一个按钮。
+
+两个按钮最终都由 systemd 在 4 秒后执行：`poweroff-if-relaxed` 会再核对一次扭矩，
+`poweroff-anyway` 不再核对、只做 `os.sync()` 后关机。
+
 ## 安装维护助手
 
 在使用 `/var/lib/microduck-studio` 保存状态的目标板上，将 `deploy/microduck-maintenance` 以 root:root、0755 安装到 `/usr/local/sbin/microduck-maintenance`。助手与总线、标定助手共用 `/run/microduck-helper/helper.lock`。需要 Python 3.11 或更新版本、sudo 和 systemd。恢复相机设备树时还需要 fdtoverlay。
@@ -9,7 +22,7 @@
 先核对 Studio 服务用户，再用 visudo 授权。若用户为 radxa，授权行如下。四个参数必须逐个列出，内部延时操作由 systemd 调用。
 
 ```sudoers
-radxa ALL=(root) NOPASSWD: /usr/local/sbin/microduck-maintenance export, /usr/local/sbin/microduck-maintenance preview, /usr/local/sbin/microduck-maintenance restore, /usr/local/sbin/microduck-maintenance shutdown
+radxa ALL=(root) NOPASSWD: /usr/local/sbin/microduck-maintenance export, /usr/local/sbin/microduck-maintenance preview, /usr/local/sbin/microduck-maintenance restore, /usr/local/sbin/microduck-maintenance shutdown, /usr/local/sbin/microduck-maintenance shutdown-board
 ```
 
 ## 私密备份
