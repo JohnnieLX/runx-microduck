@@ -14,3 +14,6 @@ analysis-output/
 
 # Local developer tool settings.
 .claude/
+
+# 出包产物（release.sh 生成，不进库）
+dist/

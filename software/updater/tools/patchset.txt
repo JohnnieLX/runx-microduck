@@ -1,0 +1,24 @@
+# 我们有意偏离上游的文件清单（补丁集）
+#
+# drift.sh 用它跟「上游本次改动」取交集：交集非空就说明上游动到了我们的补丁面，
+# 需要人工判断谁赢。只列真正我们自己改/加的文件，不列整次合并带来的文件。
+#
+# 格式：每行一个仓库相对路径，# 开头为注释，空行忽略。
+
+# --- duck-echo：我们加的远端对话链路 + 语音动作立即执行 ---
+software/duck-echo/intent_gateway.py
+software/duck-echo/remote_dialogue.py
+software/duck-echo/remote_models.py
+software/duck-echo/duck_echo.py
+software/duck-echo/continuous_audio.py
+software/duck-echo/duck-echo.service
+software/duck-echo/speech_control.py
+software/duck-echo/install.py
+
+# --- 打包与发布工具（我们自己的） ---
+software/updater/build_package.py
+software/updater/package.py
+software/updater/tools/release.sh
+software/updater/tools/drift.sh
+software/updater/tools/publish.sh
+software/updater/tools/patchset.txt
