@@ -82,9 +82,14 @@ export function VoiceModelSettings({ api }) {
                placeholder=${system.base_url || '留空沿用系统配置'}
                onInput=${e => setBaseUrl(e.currentTarget.value)} /></label>
       <label>TTS 音色（可选）
-        <input aria-label="语音回复音色" maxlength="80" value=${voice} spellcheck="false"
+        ${voices.length ? html`<select aria-label="语音回复音色" value=${voice}
+                 onChange=${e => setVoice(e.currentTarget.value)}>
+          <option value="">留空沿用系统配置</option>
+          ${voice && !voices.some(v => v.id === voice) ? html`<option value=${voice}>${voice}（不在列表）</option>` : null}
+          ${voices.map(v => html`<option key=${v.id} value=${v.id}>${v.id}${v.desc ? ' · ' + v.desc : ''}</option>`)}
+        </select>` : html`<input aria-label="语音回复音色" maxlength="80" value=${voice} spellcheck="false"
                placeholder="留空沿用系统配置"
-               onInput=${e => setVoice(e.currentTarget.value)} /></label>
+               onInput=${e => setVoice(e.currentTarget.value)} />`}</label>
       <label class="ai-wide">API Key（可选）
         <input aria-label="语音回复 API Key" type="password" maxlength="300" value=${key}
                autocomplete="off" spellcheck="false"

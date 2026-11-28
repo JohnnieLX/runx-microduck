@@ -131,16 +131,24 @@ class VoiceModel:
 
     def voices(self):
         """鸭子实际用的 /tts 服务支持哪些音色；取不到就返回空表，页面回落到手填。"""
-        current, env = self.read(), _env_values()
-        base = (current.get('tts_base_url') or env.get('ECHO_TTS_BASE_URL') or '').strip().rstrip('/')
+        current = self.read()
+        base = (current.get('tts_base_url') or '').strip().rstrip('/')
+        key = current.get('tts_api_key') or ''
+        # /etc/default/duck-echo 是 root 600，Studio（radxa）读不到，所以只用
+        # Studio 自己的朗读配置兜底：两条链路现在指向同一个 /tts 服务。
+        try:
+            studio = json.loads((self.path.parent / 'tts-settings.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            studio = {}
+        if isinstance(studio, dict) and studio.get('provider') == 'custom':
+            base = base or (studio.get('base_url') or '').strip().rstrip('/')
+            key = key or (studio.get('api_key') or '')
         if not base:
             return {'voices': [], 'base_url': '', 'error': 'unset'}
         if not base.lower().startswith(('http://', 'https://')):
             return {'voices': [], 'base_url': base, 'error': 'invalid'}
         if base.lower().startswith('http://') and not _private_or_loopback(base):
             return {'voices': [], 'base_url': base, 'error': 'insecure'}
-        key = (current.get('tts_api_key') or env.get('ECHO_TTS_API_KEY')
-               or env.get('ECHO_LLM_API_KEY') or '')
         request = urllib.request.Request(base + '/voices', headers={'Accept': 'application/json'})
         if key:
             request.add_header('Authorization', 'Bearer ' + key)

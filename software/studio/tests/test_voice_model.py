@@ -94,16 +94,36 @@ class VoiceModelTests(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            self.defaults.write_text('ECHO_TTS_BASE_URL=http://127.0.0.1:%d\n'
-                                     'ECHO_LLM_API_KEY=sk-system\n' % server.server_address[1],
-                                     encoding='utf-8')
+            self.service.save({'model': 'model-x',
+                               'tts_base_url': 'http://127.0.0.1:%d' % server.server_address[1]})
             result = self.service.voices()
             self.assertEqual(result['voices'], [{'id': 'xiaobei', 'desc': '活泼'}])
         finally:
             server.shutdown(); server.server_close()
 
+    def test_voice_list_falls_back_to_studio_tts_config(self):
+        import http.server, threading
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_GET(self):
+                body = b'{"voices":[{"id":"default","desc":"d"}]}'
+                self.send_response(200); self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length', str(len(body))); self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a): pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            (self.root / 'tts-settings.json').write_text(json.dumps({
+                'enabled': True, 'provider': 'custom', 'speaker': 'default',
+                'base_url': 'http://127.0.0.1:%d' % server.server_address[1],
+                'api_key': 'sk-x'}), encoding='utf-8')
+            self.assertEqual([v['id'] for v in self.service.voices()['voices']], ['default'])
+        finally:
+            server.shutdown(); server.server_close()
+
     def test_voice_list_reports_unreachable_without_raising(self):
-        self.defaults.write_text('ECHO_TTS_BASE_URL=http://127.0.0.1:1\n', encoding='utf-8')
+        self.service.save({'model': 'model-x', 'tts_base_url': 'http://127.0.0.1:1'})
         result = self.service.voices()
         self.assertEqual(result['voices'], [])
         self.assertEqual(result['error'], 'unreachable')
