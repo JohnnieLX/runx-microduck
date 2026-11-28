@@ -8,6 +8,7 @@ from .ai_client import CompatibleClient, RequestControl, validate_messages
 from .ai_connections import Connections, AiError
 from .tts import TtsService
 from .ai_tools import RobotTools
+from .voice_model import VoiceModel
 from .speech_motion import SpeechMotion
 
 
@@ -17,6 +18,7 @@ class AiService:
         self.store = Connections(state_dir)
         self.client = CompatibleClient(timeout=40)
         self.tts = TtsService(state_dir)
+        self.voice = VoiceModel(state_dir)
         self.tools = RobotTools(state_dir,robotd,pad)
         self.speech_motion = SpeechMotion(self.tools)
         self.tools.speech_motion = self.speech_motion
@@ -31,7 +33,7 @@ class AiService:
         return tools
 
     async def view(self):
-        return {**await asyncio.to_thread(self.store.view), "tts":await asyncio.to_thread(self.tts.view),"tools":self.tools.view()}
+        return {**await asyncio.to_thread(self.store.view), "tts":await asyncio.to_thread(self.tts.view),"tools":self.tools.view(),"voice":await asyncio.to_thread(self.voice.view)}
 
     async def handle(self, body):
         if not isinstance(body, dict):
@@ -58,6 +60,13 @@ class AiService:
             return {'audio':await self.tts.preview()}
         if op == 'tts_stop' and set(body) == {'op'}:
             return {'tts':await asyncio.to_thread(self.tts.stop)}
+        # 鸭子按 R3 的语音回复模型：Studio 写覆盖文件，duck-echo 下一轮热加载。
+        if op == 'voice_get' and set(body) == {'op'}:
+            return {'voice':await asyncio.to_thread(self.voice.view)}
+        if op == 'voice_save' and set(body) == {'op','settings'}:
+            return {'voice':await asyncio.to_thread(self.voice.save, body['settings'])}
+        if op == 'voice_clear' and set(body) == {'op'}:
+            return {'voice':await asyncio.to_thread(self.voice.clear)}
         fields = {'save' :{'op','connection'}, 'select':{'op','id'}, 'delete':{'op','id'},
                   'test':{'op','id','revision'}, 'chat':{'op','id','revision','messages'}}
         allow_camera = body.get('allow_camera', False)
