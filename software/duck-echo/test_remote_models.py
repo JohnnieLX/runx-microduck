@@ -360,5 +360,32 @@ class HttpAsrTests(unittest.TestCase):
         models.HttpAsr('http://127.0.0.1:1181', 'sk-asr')
 
 
+class EndpointTests(unittest.TestCase):
+    """自定义 API：完整地址不再重复追加；内网明文放行，公网明文仍拒。"""
+
+    def test_full_endpoint_is_not_appended_twice(self):
+        self.assertEqual(models._chat_endpoint('https://x/v1/chat/completions'),
+                         'https://x/v1/chat/completions')
+        self.assertEqual(models._service_endpoint('https://x/tts', '/tts'), 'https://x/tts')
+        self.assertEqual(models._service_endpoint('https://x/v1/', '/asr'), 'https://x/v1/asr')
+
+    def test_private_network_plain_http_is_allowed(self):
+        for base in ('http://192.168.3.10:11434/v1', 'http://10.0.0.5/v1',
+                     'http://172.16.4.4:8080/v1', 'http://127.0.0.1:11434/v1',
+                     'http://localhost:11434/v1', 'http://[fe80::1]/v1'):
+            with self.subTest(base=base):
+                self.assertTrue(models._chat_endpoint(base).startswith('http://'))
+
+    def test_public_plain_http_is_still_rejected(self):
+        for base in ('http://api.example.com/v1', 'http://8.8.8.8/v1'):
+            with self.subTest(base=base):
+                with self.assertRaises(ValueError):
+                    models._chat_endpoint(base)
+
+    def test_https_is_always_allowed(self):
+        self.assertEqual(models._chat_endpoint('https://api.example.com/v1'),
+                         'https://api.example.com/v1/chat/completions')
+
+
 if __name__ == '__main__':
     unittest.main()

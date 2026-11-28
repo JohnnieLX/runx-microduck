@@ -326,6 +326,20 @@ class DialogueOverrideTests(unittest.TestCase):
         adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
         self.assertEqual(adapters.llm.model, 'qwen3-vl:4b-instruct')
 
+    def test_custom_asr_and_tts_endpoints(self):
+        import json
+        self.path.write_text(json.dumps({
+            'model': 'local-llm', 'asr_base_url': 'http://192.168.3.10:1181',
+            'asr_api_key': 'sk-asr', 'tts_base_url': 'http://192.168.3.10:1181/tts',
+            'tts_api_key': 'sk-tts', 'tts_voice': 'v1'}), encoding='utf-8')
+        adapters = echo.dialogue_adapters(SimpleNamespace(), self.env)
+        self.assertEqual(adapters.asr.url, 'http://192.168.3.10:1181/asr')
+        self.assertEqual(adapters.asr._api_key, 'sk-asr')
+        # 填的是完整接口地址时不再重复追加路径
+        self.assertEqual(adapters.tts.url, 'http://192.168.3.10:1181/tts')
+        self.assertEqual(adapters.tts._api_key, 'sk-tts')
+        self.assertEqual(adapters.llm._api_key, 'sk-env')
+
     def test_refresh_is_noop_until_the_file_changes(self):
         import json
         self.path.write_text(json.dumps({'model': 'a'}), encoding='utf-8')

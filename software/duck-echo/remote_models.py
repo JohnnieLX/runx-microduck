@@ -8,6 +8,7 @@ as an offline fallback.
 """
 import array
 import io
+import ipaddress
 import json
 import sys
 import urllib.error
@@ -109,17 +110,30 @@ def decode_tts_audio(data, channels=2):
     return _stereo_from_mono(data) if channels == 1 else data
 
 
+def _plain_http_allowed(host):
+    """明文 HTTP 只放行本机与内网：自建模型通常跑在同一网段的机器上。"""
+    if host in LOOPBACK_HOSTS:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False  # 域名不猜，避免把公网域名当内网
+    return address.is_loopback or address.is_private or address.is_link_local
+
+
 def _service_endpoint(base_url, path):
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError('provider base_url is required')
     parsed = urllib.parse.urlsplit(base_url.strip())
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise ValueError('provider base_url must be an absolute http(s) URL')
-    if parsed.scheme == 'http' and parsed.hostname not in LOOPBACK_HOSTS:
-        raise ValueError('plain HTTP is only allowed for loopback provider endpoints')
+    if parsed.scheme == 'http' and not _plain_http_allowed(parsed.hostname):
+        raise ValueError('plain HTTP is only allowed for loopback or private-network provider endpoints')
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError('provider base_url must not carry credentials, query, or fragment')
-    return base_url.strip().rstrip('/') + path
+    base = base_url.strip().rstrip('/')
+    # 允许直接填完整接口地址：已经带了目标路径就不再追加，避免 .../chat/completions/chat/completions
+    return base if base.endswith(path) else base + path
 
 
 def _chat_endpoint(base_url):

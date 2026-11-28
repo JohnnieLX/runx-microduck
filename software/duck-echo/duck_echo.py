@@ -140,7 +140,8 @@ DIALOGUE_DEFAULTS = {
 # 放在 Studio 的状态目录里，两边同用户（radxa），不需要 root，也不需要改 sudoers。
 # 优先级：本文件 > /etc/default/duck-echo 的环境变量 > 内置默认值。
 VOICE_DIALOGUE_CONFIG = '/var/lib/microduck-studio/voice-dialogue.json'
-OVERRIDE_FIELDS = ('model', 'base_url', 'api_key', 'tts_voice')
+OVERRIDE_FIELDS = ('model', 'base_url', 'api_key', 'tts_voice',
+                   'tts_base_url', 'tts_api_key', 'asr_base_url', 'asr_api_key')
 
 
 def dialogue_config_path(path=None, environ=None):
@@ -195,21 +196,23 @@ def dialogue_adapters(args, environ=os.environ):
             'remote ASR/LLM/TTS provider API contracts are not configured; '
             'set ECHO_LLM_API_KEY in /etc/default/duck-echo')
     from remote_models import HttpAsr, HttpTts, OpenAIChatLlm
-    asr_url = (environ.get('ECHO_ASR_BASE_URL') or DIALOGUE_DEFAULTS['asr_base_url']).strip()
+    asr_url = (override.get('asr_base_url') or environ.get('ECHO_ASR_BASE_URL')
+               or DIALOGUE_DEFAULTS['asr_base_url']).strip()
     if asr_url.lower() == 'local':
         from speech_control import LocalAsr
         asr = LocalAsr(getattr(args, 'voice_model', '/opt/duck-echo/models/vosk-model-small-cn-0.22'),
                        getattr(args, 'speech_deps', '/opt/duck-echo/asr-deps'))
     else:
-        asr = HttpAsr(asr_url, environ.get('ECHO_ASR_API_KEY') or env_key)
+        asr = HttpAsr(asr_url, override.get('asr_api_key') or environ.get('ECHO_ASR_API_KEY') or env_key)
     return SimpleNamespace(
         asr=asr,
         llm=OpenAIChatLlm(override.get('base_url') or environ.get('ECHO_LLM_BASE_URL')
                           or DIALOGUE_DEFAULTS['llm_base_url'],
                           override.get('model') or environ.get('ECHO_LLM_MODEL')
                           or DIALOGUE_DEFAULTS['llm_model'], key),
-        tts=HttpTts(environ.get('ECHO_TTS_BASE_URL') or DIALOGUE_DEFAULTS['tts_base_url'],
-                    environ.get('ECHO_TTS_API_KEY') or env_key,
+        tts=HttpTts(override.get('tts_base_url') or environ.get('ECHO_TTS_BASE_URL')
+                    or DIALOGUE_DEFAULTS['tts_base_url'],
+                    override.get('tts_api_key') or environ.get('ECHO_TTS_API_KEY') or env_key,
                     voice=override.get('tts_voice') or environ.get('ECHO_TTS_VOICE') or None),
     )
 

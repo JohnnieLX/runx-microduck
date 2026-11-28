@@ -265,6 +265,7 @@ class VoiceControl:
         if adapters is None:
             return
         self.dialogue.llm, self.dialogue.tts = adapters.llm, adapters.tts
+        self.dialogue.asr = adapters.asr
 
     def _run(self):
         try:
