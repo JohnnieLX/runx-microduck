@@ -3781,7 +3781,8 @@ PLAY_SECTIONS = {
     "autonomous": {"feature": "autonomous", "keys": {"pad_idle_s": ("float", 30.0, 5.0, 300.0)}},
     "chorale": {"feature": "autonomous", "keys": {"accept": ("bool", False)}},
     "idle": {"feature": "quiet_defaults", "keys": {"enabled": ("bool", False), "after_s": ("float", 2.0, 1.0, 30.0)}},
-    "audio": {"feature": None, "inline": True, "keys": {"greet": ("bool", True)}},
+    # volume 是设置页「扬声器」存的（studio/volume.py）：主程序每次启动把喇叭调到这个值，不写就是不动（板子开机是最大）
+    "audio": {"feature": None, "inline": True, "keys": {"greet": ("bool", True), "volume": ("int", 100, 0, 100)}},
     # 摄像头自动曝光的上限（mediad 每秒重读）。快门 1700 行是 control.66 起 IMX219 的默认
     "camera_ae": {"feature": "camera_ae", "keys": {
         "max_exposure_lines": ("int", 1700, 600, 1760), "max_digital_gain": ("float", 16.0, 1.0, 64.0)}},
@@ -3993,6 +3994,14 @@ def verb_play_set(op, args):
         for key, need in (PLAY_SECTIONS[section].get("key_features") or {}).items():
             if key in wanted and features.get(need) is not True:
                 raise Stop(EXIT_STATE, "play_unsupported", f"现在的配套驱动不认 [{section}] {key}：先在设置里装新版配套驱动")
+    # [audio] volume：只有主程序自己报了能调音量（robot.volume 回 applies）才写；更早的配套驱动不认这个键
+    if section == "audio" and "volume" in wanted:
+        try:
+            answer = op.ctx.rpc("robot.volume", {}, 1.0)
+        except RpcError as e:
+            raise Stop(EXIT_STATE, "play_unsupported", f"现在的配套驱动不能调音量，没存：{e}") from e
+        if not isinstance(answer, dict) or answer.get("applies") is not True:
+            raise Stop(EXIT_STATE, "play_unsupported", "现在的配套驱动不能调音量：先在设置里装 control.66 或更新的配套驱动")
     op.take_lock("玩法设置", PLAY_LOCK)
     handle, deadline = None, op.ctx.now() + SKILL_TABLE_LOCK_WAIT
     while handle is None:

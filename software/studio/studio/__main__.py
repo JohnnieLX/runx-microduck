@@ -208,6 +208,11 @@ def main(argv=None):
     if not a.bench:
         from .play import Play
         play = Play(rd, log, root=a.dev_duck_root or "/")
+    # 设置页「扬声器」（音量 / 静音）。台架模式不连主程序，就不开
+    volume = None
+    if not a.bench:
+        from .volume import Speaker
+        volume = Speaker(rd, log, state_dir=state_dir, root=a.dev_duck_root or "/")
     from .sensors import Sensors
     sensors = Sensors(log=log, root=a.dev_duck_root or "/", tof_addr=a.tof,
                       camera_signaling_port=a.camera_signaling_port, camera_addr=a.camera_socket)
@@ -223,7 +228,7 @@ def main(argv=None):
     app = build_app(auth=auth, robotd=rd, log=log, web_dir=a.web_dir, duck=duck, names=names, state_dir=state_dir,
                     dev_autologin=a.dev_autologin, servo=servo, imu=imu, pad=pad, onboard=onboard, battery=battery,
                     tune=tune, net=net, commit=commit, models=models, sensors=sensors, sensor_auto=sensor_auto, ca_cert=ca_cert,
-                    walkcheck=walkcheck, more_motions=motions, play=play)
+                    walkcheck=walkcheck, more_motions=motions, play=play, volume=volume)
     any_host = host in ("0.0.0.0", "")
     log.info(f"网页地址：{scheme}://{'<鸭子 IP>' if any_host else host}:{port}/", cat="系统", dedup=False)
     if tls:

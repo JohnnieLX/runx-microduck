@@ -14,6 +14,7 @@
 - [chorale] accept、[idle]：control.66 起主程序每秒重读（live_play.rs，上报 control_features.live_play）→ 马上生效；
   更早的配套驱动只在启动时读 → 重启鸭子后生效。页面按主程序报的能力显示。
 - [audio] greet：开机打招呼，本来就是主程序起来那一刻的事 → 下次开机生效。
+- [audio] volume：喇叭音量，设置页「扬声器」改（volume.py）；开机时主程序把喇叭调到这个值。
 - [laser] color（红 / 绿 / 都追）：只有报了 control_features.laser_color 的主程序（control.66 起）认这个键
   （0.23.2 线的老主程序把不认识的键丢掉、照旧追红色；更老的可能整份配置都不用），所以不支持时不让写。
 - [laser] stop_m 默认 0.12：control.66 起飞特上不写就是 0.12（官方 0.25），搜索每秒 5 次（官方 1 次）。
@@ -42,7 +43,9 @@ SECTIONS = {
     "chorale": {"feature": "chorale", "live": False, "keys": {"accept": ("bool", False)}},
     "idle": {"feature": "quiet_defaults", "live": False, "keys": {
         "enabled": ("bool", False), "after_s": ("float", 2.0, 1.0, 30.0)}},
-    "audio": {"feature": None, "live": False, "inline": True, "keys": {"greet": ("bool", True)}},
+    # volume 是设置页「扬声器」存的（volume.py）：主程序每次启动把喇叭调到这个值，不写就是不动（板子开机是最大）
+    "audio": {"feature": None, "live": False, "inline": True,
+              "keys": {"greet": ("bool", True), "volume": ("int", 100, 0, 100)}},
     # 摄像头自动曝光的上限，摄像头页上改（mediad 每秒重读 → 马上生效）
     "camera_ae": {"feature": "camera_ae", "live": True, "keys": {
         "max_exposure_lines": ("int", 1700, 600, 1760), "max_digital_gain": ("float", 16.0, 1.0, 64.0)}},

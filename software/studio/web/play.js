@@ -325,7 +325,7 @@ export function PlayPage({ api, link, pd }) {
       </${Card}>
       <${Card} id="greet" title="开机打招呼" what="主程序起来时叫一声，听到就知道它起来了。卡上原来的 control.48 也有，所以这一项默认开着；嫌吵可以关。它本来就是开机那一下的事：下次开机生效。"
         on=${s.audio?.values?.greet !== false} avail=${true} busy=${busy}
-        onToggle=${() => save('audio', { greet: s.audio?.values?.greet === false }, s.audio?.values?.greet === false ? '开机打招呼已开，下次开机生效' : '开机打招呼已关，下次开机生效')}>
+        onToggle=${() => save('audio', { greet: s.audio?.values?.greet === false, volume: s.audio?.values?.volume }, s.audio?.values?.greet === false ? '开机打招呼已开，下次开机生效' : '开机打招呼已关，下次开机生效')}>
         ${s.audio?.customized ? html`<p class="pl-bad">${s.audio.customized}</p>` : null}
       </${Card}>
       <ul class="pl-facts">

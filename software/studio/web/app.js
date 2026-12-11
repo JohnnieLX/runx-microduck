@@ -14,6 +14,7 @@ import { CheckPage } from './check.js';
 import { PadPage, padActivity, padGo } from './pad.js';
 import { BatteryCell } from './battery.js';
 import { BatterySettings } from './settings-battery.js';
+import { SpeakerSettings } from './settings-volume.js';
 import { MicrophonePage } from './microphone.js';
 import { AiSettings } from './settings-ai.js';
 import { UpdateNotice, UpdateSettings } from './settings-updates.js';
@@ -835,6 +836,7 @@ function Settings({ st, tune }) {
     <${AiSshEntry} />
     <${UpdateSettings} api=${api} csrf=${csrf} />
     <${AiSettings} api=${api} />
+    <${SpeakerSettings} api=${api} />
     <a class="board microphone-settings-link" href="#/microphone">麦克风：输入选择、语音蓝牙与复读自测 →</a>
     <a class="board microphone-settings-link" href="#/play">玩法：追激光、跟随、自主、合唱和小习惯的开关与设置 →</a>
     <div class="board" style="padding:16px 20px;display:flex;flex-wrap:wrap;gap:12px;align-items:center">

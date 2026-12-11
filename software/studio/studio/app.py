@@ -197,7 +197,7 @@ def _bus_give_back(by, servo=None):
 
 def build_app(*, auth, robotd, log, web_dir, duck, names=(), state_dir=None, dev_autologin=False, servo=None, imu=None, pad=None,
               onboard=None, battery=None, tune=None, net=None, commit=None, ssh_home=None, models=None, sensors=None, updates=None,
-              sensor_auto=None, ca_cert=None, walkcheck=None, more_motions=None, play=None):
+              sensor_auto=None, ca_cert=None, walkcheck=None, more_motions=None, play=None, volume=None):
     guard = OriginGuard(names=names)
     ai = AiService(state_dir)
     microphone_settings = MicrophoneSettings(state_dir or getattr(auth, 'dir', None))
@@ -969,6 +969,36 @@ def build_app(*, auth, robotd, log, web_dir, duck, names=(), state_dir=None, dev
         except ValueError as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=getattr(e, "status", 409), headers=headers)
         return JSONResponse({"ok": True, "data": result["view"], "changed": result["changed"]}, headers=headers)
+
+    async def api_volume(request):
+        """设置页「扬声器」（volume.py）：GET 看现状；POST {volume} 调音量并存下来（0 = 静音），{preview: true} 叫一声试听。"""
+        headers = {"Cache-Control": "no-store"}
+        _, sess = session_of(request)
+        if not sess:
+            return JSONResponse({"ok": False, "error": "先登录"}, status_code=401, headers=headers)
+        if volume is None:
+            return JSONResponse({"ok": False, "error": "这里没有扬声器设置（台架模式）"}, status_code=503, headers=headers)
+        if request.method == "GET":
+            return JSONResponse({"ok": True, "data": await volume.snapshot()}, headers=headers)
+        if not origin_ok(request) or request.headers.get("x-csrf") != sess["csrf"]:
+            return JSONResponse({"ok": False, "error": "请求校验失败，刷新页面再试"}, status_code=403, headers=headers)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "不认识的操作"}, status_code=400, headers=headers)
+        try:
+            if body.get("preview") is True:
+                await volume.preview(_client_desc(request))
+                data = await volume.snapshot()
+            elif set(body) == {"volume"}:
+                data = await volume.set(body.get("volume"), _client_desc(request))
+            else:
+                return JSONResponse({"ok": False, "error": "不认识的操作"}, status_code=400, headers=headers)
+        except ValueError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=getattr(e, "status", 409), headers=headers)
+        return JSONResponse({"ok": True, "data": data}, headers=headers)
 
     async def api_models(request):
         refused = model_access(request)
@@ -2227,6 +2257,7 @@ def build_app(*, auth, robotd, log, web_dir, duck, names=(), state_dir=None, dev
         Route("/api/sensors/power", api_sensor_power, methods=["POST"]),
         Route("/api/more-motions", api_more_motions, methods=["GET", "POST"]),
         Route("/api/play", api_play, methods=["GET", "POST"]),
+        Route("/api/volume", api_volume, methods=["GET", "POST"]),
         Route("/api/models", api_models),
         Route("/api/models/op", api_model_op, methods=["POST"]),
         Route("/api/models/import", api_model_import, methods=["POST"]),
