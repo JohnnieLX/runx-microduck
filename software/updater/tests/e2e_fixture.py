@@ -15,6 +15,7 @@ import time
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from control import Controller,UpdateError,fetch
 from package import MAX_OUTER
+from repository import release_url
 
 class FixtureEngine:
     def __init__(self): self.version='2026.10.26'; self.previous='2026.10.25'
@@ -43,7 +44,7 @@ class Fixture:
         if not self.package:raise UpdateError('network','本地发布源连接失败')
         return [{'tag_name':'microduck-software-v2026.10.27','draft':False,'prerelease':False,'body':'本地语音坐下/站起与网页更新测试',
             'assets':[{'name':'2026.10.27.software-update.tar','size':self.package.stat().st_size,
-            'browser_download_url':'https://github.com/fanhao375/microduck-replica/releases/download/microduck-software-v2026.10.27/2026.10.27.software-update.tar'}]}]
+            'browser_download_url':release_url('2026.10.27')}]}]
     def download(self,url,stream,maximum):
         return fetch(f'http://127.0.0.1:{self.provider.server_port}/package',stream,maximum,loopback=True)
     def serve(self,port=0):

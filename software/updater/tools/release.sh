@@ -4,8 +4,12 @@
 #   ./release.sh                      # 版本号自动取 YYYY.MMDD.<当日序号>
 #   ./release.sh --version 2026.1128.2
 #   ./release.sh --skip-fetch         # 不联网，用本地已有 ref
+#   ./release.sh --studio-ref studio-1212 \
+#       --native-robotd /path/robotd --native-padd /path/padd \
+#       --native-mediad /path/mediad --native-detectors /path/models \
+#       --native-services /path/services
 #
-# studio 默认取上游 origin/master，duck-echo 取 our-fork；
+# studio 默认取 studio-runx，duck-echo 取 our-fork；
 # 想反过来（比如我们自己改了 Studio）用 --studio-ref our-fork。
 #
 # 私钥默认 ~/RunxProject/keys/microduck/runx-signing.key，
@@ -21,14 +25,24 @@ VERSION=""
 FETCH=1
 KEY="${RUNX_SIGNING_KEY:-$HOME/RunxProject/keys/microduck/runx-signing.key}"
 PUB="${RUNX_PUBLIC_KEY:-$HOME/RunxProject/keys/microduck/runx-signing.pub}"
+NATIVE_ROBOTD="${RUNX_NATIVE_ROBOTD:-}"
+NATIVE_PADD="${RUNX_NATIVE_PADD:-}"
+NATIVE_MEDIAD="${RUNX_NATIVE_MEDIAD:-}"
+NATIVE_DETECTORS="${RUNX_NATIVE_DETECTORS:-}"
+NATIVE_SERVICES="${RUNX_NATIVE_SERVICES:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
     --studio-ref) STUDIO_REF="$2"; STUDIO_EXPLICIT=1; shift 2 ;;
+    --native-robotd) NATIVE_ROBOTD="$2"; shift 2 ;;
+    --native-padd) NATIVE_PADD="$2"; shift 2 ;;
+    --native-mediad) NATIVE_MEDIAD="$2"; shift 2 ;;
+    --native-detectors) NATIVE_DETECTORS="$2"; shift 2 ;;
+    --native-services) NATIVE_SERVICES="$2"; shift 2 ;;
     --skip-fetch) FETCH=0; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
@@ -74,12 +88,18 @@ echo "    voice  = $REF ($VOICE_SHA)"
 
 echo "3/5 打包 + 签名"
 CHANGELOG="studio=$STUDIO_SHA voice=$VOICE_SHA built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-( cd software/updater && python3 build_package.py \
-    --repo "$REPO" --ref "$REF" \
-    --studio-repo "$REPO" --studio-ref "$STUDIO_REF" \
-    --version "$VERSION" --output "$REPO/$OUT" \
-    --signing-key "$KEY" --public-key "$PUB" \
-    --changelog "$CHANGELOG" ) || { echo "✗ 打包失败" >&2; rm -rf "$OUT"; exit 3; }
+BUILD_ARGS=(--repo "$REPO" --ref "$REF"
+  --studio-repo "$REPO" --studio-ref "$STUDIO_REF"
+  --version "$VERSION" --output "$REPO/$OUT"
+  --signing-key "$KEY" --public-key "$PUB"
+  --changelog "$CHANGELOG")
+[ -n "$NATIVE_ROBOTD" ] && BUILD_ARGS+=(--native-robotd "$NATIVE_ROBOTD")
+[ -n "$NATIVE_PADD" ] && BUILD_ARGS+=(--native-padd "$NATIVE_PADD")
+[ -n "$NATIVE_MEDIAD" ] && BUILD_ARGS+=(--native-mediad "$NATIVE_MEDIAD")
+[ -n "$NATIVE_DETECTORS" ] && BUILD_ARGS+=(--native-detectors "$NATIVE_DETECTORS")
+[ -n "$NATIVE_SERVICES" ] && BUILD_ARGS+=(--native-services "$NATIVE_SERVICES")
+( cd software/updater && python3 build_package.py "${BUILD_ARGS[@]}" ) \
+  || { echo "✗ 打包失败" >&2; rm -rf "$OUT"; exit 3; }
 
 echo "4/5 验签自检"
 for f in "$OUT/$VERSION.manifest.json" "$OUT/$VERSION.tar.zst"; do
