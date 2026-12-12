@@ -27,7 +27,7 @@ export async function discoverUpdateNotice(read,pause,signal){
       await pause(wait);
       waitBudget-=wait;
       if(signal.aborted||remaining()<=0)return null;
-      status=await read(undefined,Math.min(10000,remaining()));
+      status=await read(undefined,Math.min(30000,remaining()));
       delay=Math.min(delay*2,30000);
     }
     return usable(status)&&!status.busy&&remaining()>0?updateOffer(status)?.version||null:null;

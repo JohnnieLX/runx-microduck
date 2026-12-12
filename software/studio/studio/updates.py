@@ -3,10 +3,14 @@ import asyncio
 import json
 import os
 import re
+import time
 from pathlib import Path
 from . import helper
 
 MAX_UPLOAD=160*1024*1024
+# 页面每 2 秒读一次 /api/updates，而每次读都要 root 小助手把已安装的程序重新校验一遍（板上 3–5 秒）。
+# 不合并的话，超时的请求还会在服务端继续跑，几个标签页一叠就永远读不到状态（设置页一直「尚未登记」）。
+NATIVE_STATUS_TTL=2.0
 OPS={'check','check_auto','download','validate','install','rollback'}
 NATIVE_OPS={'native_status','native_install','native_recover','native_restore'}
 STABLE_VERSION=re.compile(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}')
@@ -46,6 +50,10 @@ class Updates:
         self.native_task=None
         self.native_gate=asyncio.Lock()
         self.native_error=None
+        self.native_probe_gate=asyncio.Lock()
+        self.native_probe_task=None
+        self.native_probe_value=None
+        self.native_probe_at=0.0
 
     def motion_locked(self):
         if os.name != 'posix':
@@ -70,10 +78,26 @@ class Updates:
         if not helper.available(): return False,'unavailable',None
         return helper.robotd_update(by,action,**kwargs)
 
-    async def native_status(self):
-        persisted=self.native_state()
+    async def _native_probe(self):
         try: ok,code,detail=await asyncio.to_thread(self.native_call,'Studio','status',timeout=10)
         except Exception: ok,code,detail=False,'unavailable',None
+        self.native_probe_value=(ok,code,detail); self.native_probe_at=time.monotonic()
+        return ok,code,detail
+
+    async def native_probe(self, *, fresh=False):
+        """同一次小助手查询给所有等待者共用，结果在 NATIVE_STATUS_TTL 秒内复用。"""
+        async with self.native_probe_gate:
+            if not fresh and self.native_probe_value is not None and time.monotonic()-self.native_probe_at<NATIVE_STATUS_TTL:
+                return self.native_probe_value
+            task=self.native_probe_task
+            if task is None or task.done():
+                task=self.native_probe_task=asyncio.ensure_future(self._native_probe())
+        # shield：页面超时断开时，正在跑的那次查询不跟着被取消，结果照样存下来给下一次用。
+        return await asyncio.shield(task)
+
+    async def native_status(self, *, fresh=False):
+        persisted=self.native_state()
+        ok,code,detail=await self.native_probe(fresh=fresh)
         fields=('active','phase','transaction_id','available','installed_sha256','target_sha256','running_verified','mode','reason',
                 'bundle_schema','bundle_current','components','restorable','direct_upgrade')
         value={key:detail[key] for key in fields if isinstance(detail,dict) and key in detail} if ok else dict(persisted)
@@ -122,7 +146,7 @@ class Updates:
                 raise UpdateError('busy','网页 / 语音更新任务尚未结束',409)
             self.native_error=None
             self.native_task=asyncio.create_task(run())
-        return {'ok':True,'native':await self.native_status()}
+        return {'ok':True,'native':await self.native_status(fresh=True)}
 
     async def connect(self):
         from .rpc import open_conn
