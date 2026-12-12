@@ -30,6 +30,12 @@ class NativePackage(unittest.TestCase):
                 info=tarfile.TarInfo(name);info.size=len(data);archive.addfile(info,io.BytesIO(data))
         return buffer.getvalue()
 
+    def empty_archive(self):
+        buffer=io.BytesIO()
+        with tarfile.open(fileobj=buffer,mode='w'):
+            pass
+        return buffer.getvalue()
+
     def build(self,native=None,*,native_source=None,padd=None,bundle_source=None,extra=None,voice_source=None,reader=True):
         self.assertIn('native_robotd',__import__('inspect').signature(B.build).parameters,'missing optional native publisher input')
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,10 +47,10 @@ class NativePackage(unittest.TestCase):
             def run(argv,**kwargs):
                 if argv[0]=='fake-zstd': kwargs['stdout'].write(kwargs['input'])
                 if '-S' in argv: Path(argv[argv.index('-x')+1]).write_bytes(b'signature')
-            with mock.patch.object(B.subprocess,'check_output',side_effect=['a'*40,self.frozen(native_source,bundle_source=bundle_source,extra=extra,voice_source=voice_source,reader=reader)]), mock.patch.object(B.subprocess,'run',side_effect=run), mock.patch.object(B.shutil,'which',return_value='fake-zstd'):
+            with mock.patch.object(B.subprocess,'check_output',side_effect=['a'*40,self.frozen(native_source,bundle_source=bundle_source,extra=extra,voice_source=voice_source,reader=reader),self.empty_archive()]), mock.patch.object(B.subprocess,'run',side_effect=run), mock.patch.object(B.shutil,'which',return_value='fake-zstd'):
                 B.build(root,'HEAD','2026.10.30',root,'secret','public',zstd='fake-zstd',native_robotd=binary if native else None,**kwargs)
             with tarfile.open(root/'2026.10.30.tar.zst') as archive:
-                return {item.name:archive.extractfile(item).read() for item in archive}
+                return {item.name:archive.extractfile(item).read() for item in archive if item.isfile()}
 
     def test_no_native_input_retains_no_payload(self):
         files=self.build()

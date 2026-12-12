@@ -122,7 +122,8 @@ User=root
 RuntimeDirectory=microduck-updater
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
-UMask=0077
+# 新装的版本目录要让 radxa 跑的中控和语音服务读得到：0077 会建成只有 root 能进，装完必然起不来、整体退回
+UMask=0022
 Environment=PATH=/usr/local/lib/microduck-updater/engine-bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart={STABLE}/updaterd --config /etc/microduck-updater/updater.toml --socket /run/microduck-updater/engine.sock --token /var/lib/microduck-updater/unused-account.json
 Restart=on-failure
@@ -352,18 +353,20 @@ def bootstrap(root,package,public_key,engine,engine_command=None,offline=False):
             # recorder/servo command can begin between readiness and the first swap.
             if (root/'var/lib/microduck-studio/servo-session.json').exists() or (root/'home/radxa/studio-dev/state/servo-session.json').exists():
                 raise ValueError('close the servo session before bootstrapping')
-            from control import Engine,check_robot,json_socket,atomic_json
+            from control import Engine,require_model_idle,json_socket,atomic_json,check_hardware
             from health import identities
-            robot=Engine('/run/robotd.sock'); before=robot.call('robot.busStatus'); time.sleep(.3)
-            check_robot(robot.call('robot.busStatus'),robot.call('robot.health'),before)
+            robot=Engine('/run/robotd.sock')
+            require_model_idle(robot)
+            check_hardware(robot)
+            # Runx: 我们的 duck-echo 自带远端对话链路，bootstrap 前必须先停掉监听与音乐律动。
             audio=json_socket('/run/duck-echo/control.sock',{'method':'status'})
             if audio.get('ok') is not True or any(audio.get('status',{}).get(key) is not False for key in ('listening','music')):
                 raise ValueError('turn off voice/music before bootstrapping')
             atomic_json('/run/microduck-updater/protected-services.json',identities())
             stopped=True
             subprocess.run(['systemctl','stop','microduck-studio','duck-echo'],check=True)
-            before=robot.call('robot.busStatus');time.sleep(.3)
-            check_robot(robot.call('robot.busStatus'),robot.call('robot.health'),before)
+            require_model_idle(robot)
+            check_hardware(robot)
             legacy=root/'home/radxa/studio-dev/state'; destination=root/'var/lib/microduck-studio'
             if legacy.is_dir():
                 import pwd

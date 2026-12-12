@@ -6,6 +6,7 @@
 | 脚本 | 作用 |
 |---|---|
 | `release.sh` | 一条命令出包：fetch → 双源 archive → `build_package.py` → `minisign -V` → `dist/<version>/` |
+| `publish-github.sh` | 把 `dist/<version>/` 的正式包发布到我们自己的 GitHub Release；默认 dry-run |
 | `drift.sh` | 上游漂移报告：上游本次改动 ∩ 我们的补丁面（`patchset.txt`），有交集就要求人工合并 |
 | `publish.sh` | 把包放进板端 catalog 并让引擎验签；`--apply` 才会真的升级 |
 | `install-health.sh` | 给板端健康探针打「按语音模式判定」补丁（**刷机后必须重跑**） |
@@ -18,9 +19,11 @@
 export DUCK_SUDO_PASS='...'          # 或交互输入
 
 ./drift.sh                            # 1. 看上游有没有动我们的补丁面
-./release.sh                          # 2. 出包（默认 studio=origin/master、duck-echo=our-fork）
-./publish.sh 2026.1128.3              # 3. 上板让引擎验签（不动系统）
-./publish.sh 2026.1128.3 --apply      # 4. 真升级（含健康门，失败自动回滚）
+./release.sh                          # 2. 出包（默认 studio=studio-runx、duck-echo=our-fork）
+./publish-github.sh 2026.1128.3       # 3. dry-run 检查 GitHub Release 命令
+./publish-github.sh 2026.1128.3 --execute  # 4. 由操作者确认后创建 Release
+./publish.sh 2026.1128.3              # 5. 上板让引擎验签（不动系统）
+./publish.sh 2026.1128.3 --apply      # 6. 真升级（含健康门，失败自动回滚）
 ```
 
 回滚：

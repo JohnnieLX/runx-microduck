@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.duck.tts</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__TTS_ROOT__/app.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__TTS_ROOT__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DUCK_TTS_DEVICE</key>
+        <string>__DUCK_TTS_DEVICE__</string>
+        <key>DUCK_TTS_PORT</key>
+        <string>__DUCK_TTS_PORT__</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>OMP_NUM_THREADS</key>
+        <string>4</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/tts.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/tts.err.log</string>
+</dict>
+</plist>

@@ -193,8 +193,13 @@ def _soften_terrain_contacts(spec: _mujoco.MjSpec) -> None:
 def make_microduck_velocity_env_cfg(
     play: bool = False,
     rough: bool = False,
+    goal: bool = False,
 ) -> ManagerBasedRlEnvCfg:
-    """Create Microduck velocity tracking environment configuration."""
+    """Create Microduck velocity tracking environment configuration.
+
+    ``goal=True`` 装上目标点跟随命令（GoalVelocityCommand）：cmd 三个槽位的
+    物理语义不变，只是采样分布由「独立均匀随机」换成「由目标点极坐标推导」。
+    """
 
     std_standing = {
         # Lower body — tighter to keep the robot in home pose when standing
@@ -649,9 +654,23 @@ def make_microduck_velocity_env_cfg(
     command.ranges.lin_vel_y = (-0.3, 0.3)
     command.ranges.ang_vel_z = (-1.0, 1.0)
     command.viz.z_offset = 0.5
-    cfg.commands["twist"] = microduck_mdp.VelocityCommandCommandOnlyCfg(**vars(command))
-    # Explicit turn-in-place bucket (see TURN_IN_PLACE_FRACTION above).
-    cfg.commands["twist"].rel_turn_in_place_envs = TURN_IN_PLACE_FRACTION
+    if goal:
+        # Goal-reaching variant: cmd 仍然是 (vx[m/s], vy[m/s], wz[rad/s])，只是
+        # 由机体坐标系里的一个目标点每步推导出来。见 tasks/goal_command.py。
+        from mjlab_microduck.tasks.goal_command import GoalVelocityCommandCfg
+
+        goal_cfg = GoalVelocityCommandCfg(**vars(command))
+        # 目标点已经在「到达即停 + 全向方位」里天然覆盖了转身，不需要
+        # turn-in-place 桶，也不需要随机 standing env。
+        goal_cfg.rel_turn_in_place_envs = 0.0
+        goal_cfg.rel_standing_envs = 0.0
+        # 走到 0.3–1.2 m 外的一个点需要几秒，命令窗口必须比 velocity 的长。
+        goal_cfg.resampling_time_range = (5.0, 10.0)
+        cfg.commands["twist"] = goal_cfg
+    else:
+        cfg.commands["twist"] = microduck_mdp.VelocityCommandCommandOnlyCfg(**vars(command))
+        # Explicit turn-in-place bucket (see TURN_IN_PLACE_FRACTION above).
+        cfg.commands["twist"].rel_turn_in_place_envs = TURN_IN_PLACE_FRACTION
 
     # Head pose command (4D deltas from HOME, in joint order:
     #   neck_pitch, head_pitch, head_yaw, head_roll). Tracked as a primary
@@ -888,6 +907,10 @@ def make_microduck_velocity_env_cfg(
     if not rough:
         del cfg.curriculum["terrain_levels"]
     del cfg.curriculum["command_vel"]
+    # 目标点跟随任务里「站立」是到达目标的结果，不是随机注入的；这条
+    # curriculum 会把 rel_standing_envs 一路推到 0.25，必须去掉。
+    if goal:
+        del cfg.curriculum["standing_envs"]
 
     # head_pose_bias ramp: OFF until iter 600, then 1.0 → 3.0 by iter 1500.
     # Held at 0 early because a posture-precision term is a distraction before
@@ -947,3 +970,9 @@ MicroduckRlCfg = RslRlOnPolicyRunnerCfg(
     num_steps_per_env=24,
     max_iterations=50_000,
 )
+
+# 目标点跟随任务：独立的 experiment_name（AGENTS.md 要求每个任务有 distinct
+# experiment_name，否则日志写进同一个目录，checkpoint 会互相覆盖）。
+MicroduckGoalRlCfg = deepcopy(MicroduckRlCfg)
+MicroduckGoalRlCfg.experiment_name = "goal"
+MicroduckGoalRlCfg.run_name = "goal"
