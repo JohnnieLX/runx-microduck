@@ -1,0 +1,6 @@
+.venv/
+models/
+repo/
+logs/
+__pycache__/
+*.pyc

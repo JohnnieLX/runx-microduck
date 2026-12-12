@@ -1,0 +1,7 @@
+-r requirements.txt
+soundfile>=0.12
+numpy
+torch>=2.3
+torchaudio>=2.3
+# The CosyVoice2 source checkout has its own requirements; install those from
+# repo/cosyvoice-src (or DUCK_COSYVOICE_SRC) as documented upstream.

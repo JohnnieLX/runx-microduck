@@ -1,0 +1,4 @@
+-r requirements.txt
+piper-tts>=1.2
+soundfile>=0.12
+numpy
