@@ -18,6 +18,7 @@ class MicroduckOnPolicyRunner(VelocityOnPolicyRunner):
 from .microduck_velocity_env_cfg import (
     make_microduck_velocity_env_cfg,
     MicroduckRlCfg,
+    MicroduckGoalRlCfg,
 )
 from .microduck_standup_env_cfg import (
     make_microduck_standup_env_cfg,
@@ -109,6 +110,24 @@ register_mjlab_task(
     env_cfg=make_microduck_velocity_env_cfg(rough=True),
     play_env_cfg=make_microduck_velocity_env_cfg(play=True, rough=True),
     rl_cfg=MicroduckRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Goal-reaching task — 同一个 61 维观测/动作契约，只是 twist 命令的采样分布
+# 换成「由目标点极坐标推导」（见 tasks/goal_command.py）。
+register_mjlab_task(
+    task_id="Mjlab-Goal-Flat-MicroDuck",
+    env_cfg=make_microduck_velocity_env_cfg(goal=True),
+    play_env_cfg=make_microduck_velocity_env_cfg(play=True, goal=True),
+    rl_cfg=MicroduckGoalRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-Goal-Rough-MicroDuck",
+    env_cfg=make_microduck_velocity_env_cfg(rough=True, goal=True),
+    play_env_cfg=make_microduck_velocity_env_cfg(play=True, rough=True, goal=True),
+    rl_cfg=MicroduckGoalRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -272,6 +291,8 @@ _BL_ROLLERS = MICRODUCK_ROLLERS_BACKLASH_ROBOT_CFG
 _BACKLASH_TASKS = (
     ("Mjlab-Velocity-Flat-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {}, MicroduckRlCfg, _BL_WALK),
     ("Mjlab-Velocity-Rough-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {"rough": True}, MicroduckRlCfg, _BL_WALK),
+    ("Mjlab-Goal-Flat-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {"goal": True}, MicroduckGoalRlCfg, _BL_WALK),
+    ("Mjlab-Goal-Rough-Backlash-MicroDuck", make_microduck_velocity_env_cfg, {"rough": True, "goal": True}, MicroduckGoalRlCfg, _BL_WALK),
     ("Mjlab-VelStand-Flat-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {}, MicroduckVelStandRlCfg, _BL_ALLCOL),
     ("Mjlab-VelStand-Rough-Backlash-MicroDuck", make_microduck_velstand_env_cfg, {"rough": True}, MicroduckVelStandRlCfg, _BL_ALLCOL),
     ("Mjlab-StandUp-Flat-Backlash-MicroDuck", make_microduck_standup_env_cfg, {}, MicroduckStandUpRlCfg, _BL_ALLCOL),
