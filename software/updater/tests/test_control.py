@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from control import Controller, UpdateError, preflight, choose_release,atomic_json
+from repository import REPOSITORY, asset_url, release_url, release_tag
 import test_packages
 
 class Engine:
@@ -39,37 +40,81 @@ class Control(unittest.TestCase):
                 fcntl.flock(voice,fcntl.LOCK_UN)
             result=self.finish(controller);self.assertTrue(entered.is_set());self.assertTrue(result['ready'])
 
-    def probe(self, bus, *, free=1024**3, studio=None):
+    @staticmethod
+    def snapshot(**changes):
+        bus={'mode':'motion','phase':'control','homed':True,'policy_enabled':False,
+             'fresh_sample':True,'all_joints_fresh':True,
+             'native':{'torque_state_confirmed':True,'joints':[
+                 {'id':i,'feedback_fresh':True,'sample_age_ms':1,'velocity_rad_s':0,'position_rad':0}
+                 for i in range(15)]}}
+        bus.update(changes)
+        return bus
+
+    def probe(self, bus, *, previous=None, health=None, free=1024**3, studio=None, hardware=True):
         with tempfile.TemporaryDirectory() as tmp:
             config = {'marker': Path(tmp) / 'installing', 'state_dir': tmp,
-                      'robot_socket': 'robot', 'studio_socket': 'studio'}
+                      'robot_socket': 'robot', 'studio_socket': 'studio',
+                      'hardware_preflight': hardware}
             def socket_reply(path, request):
                 self.assertEqual(path, 'studio', 'software preflight must not depend on audio mode')
                 return studio(request['op']) if studio else {'ready': True}
-            with (mock.patch('control.Engine') as engine,
+            calls=[]
+            replies=[bus] if not hardware else [bus, previous if previous is not None else bus, bus]
+            class Robot:
+                def call(self, method):
+                    calls.append(method)
+                    if isinstance(bus, Exception): raise bus
+                    if method=='robot.health':
+                        if isinstance(health, Exception): raise health
+                        return health if health is not None else {'battery':{'volts':7.8,'percent':70}}
+                    return replies[min(len([name for name in calls if name=='robot.busStatus'])-1,
+                                        len(replies)-1)]
+            with (mock.patch('control.Engine', return_value=Robot()),
                   mock.patch('control.json_socket', side_effect=socket_reply),
                   mock.patch('control.shutil.disk_usage', return_value=mock.Mock(free=free)),
+                  mock.patch('control.time.sleep', return_value=None),
                   mock.patch('health.identities', return_value={})):
-                rpc = engine.return_value.call
-                if isinstance(bus, Exception):
-                    rpc.side_effect = bus
-                else:
-                    rpc.return_value = bus
                 preflight(config)
-                rpc.assert_called_once_with('robot.busStatus')
+            self.calls=calls
 
-    def test_software_only_needs_a_confirmed_inactive_policy(self):
-        for bus in ({'policy_enabled':False,'homed':True},
-                    {'policy_enabled':False,'homed':False,'native':{'torque_state_confirmed':False}},
-                    {'policy_enabled':False,'all_joints_fresh':False,'native':{'joints':[{'velocity_rad_s':.4}]}},
-                    {'mode':'commissioning','policy_motion_enabled':False}):
-            with self.subTest(bus=bus): self.probe(bus)
+    def test_hardware_preflight_accepts_two_stopped_snapshots(self):
+        self.probe(self.snapshot())
+        self.assertEqual(self.calls,['robot.busStatus','robot.busStatus','robot.busStatus','robot.health'])
+
+    def test_hardware_preflight_refuses_unsafe_conditions(self):
+        moved=self.snapshot(); moved['native']['joints'][0]['position_rad']=.05
+        stale=self.snapshot(); stale['native']['joints'][0]['sample_age_ms']=300
+        fast=self.snapshot(); fast['native']['joints'][0]['velocity_rad_s']=.2
+        short=self.snapshot(); short['native']['joints']=short['native']['joints'][:14]
+        cases=[
+            ('low volts',self.snapshot(),None,{'battery':{'volts':6.9,'percent':70}}),
+            ('low percent',self.snapshot(),None,{'battery':{'volts':7.8,'percent':20}}),
+            ('no battery',self.snapshot(),None,{}),
+            ('moving between samples',self.snapshot(),moved,None),
+            ('stale sample',stale,None,None),
+            ('fast joint',fast,None,None),
+            ('missing joint',short,None,None),
+            ('torque without home',self.snapshot(homed=False),None,None),
+            ('unknown torque',self.snapshot(native={'joints':self.snapshot()['native']['joints']}),None,None),
+            ('home recovery',self.snapshot(home_recovery=True),None,None),
+            ('torque unload pending',self.snapshot(torque_off_pending=True),None,None),
+            ('previous commissioning',self.snapshot(),self.snapshot(mode='commissioning'),None),
+            ('policy active',self.snapshot(policy_enabled=True),None,None),
+        ]
+        for name,bus,previous,health in cases:
+            with self.subTest(name=name), self.assertRaises(UpdateError) as error:
+                self.probe(bus,previous=previous,health=health)
+            self.assertEqual(error.exception.code,'preflight')
+
+    def test_hardware_preflight_can_be_disabled_for_bench_units(self):
+        self.probe({'policy_enabled':False},hardware=False)
+        self.assertEqual(self.calls,['robot.busStatus'])
 
     def test_active_ambiguous_or_unreachable_policy_refuses(self):
         for bus in ({'policy_enabled':True},{'policy_enabled':False,'policy_motion_enabled':True},
                     {},None,{'policy_enabled':0},{'policy_enabled':'false'},{'mode':'motion','policy_motion_enabled':False},
                     {'mode':'commissioning','policy_enabled':None,'policy_motion_enabled':False}, ConnectionRefusedError()):
-            with self.subTest(bus=bus), self.assertRaises(UpdateError) as error: self.probe(bus)
+            with self.subTest(bus=bus), self.assertRaises(UpdateError) as error: self.probe(bus,hardware=False)
             self.assertEqual(error.exception.code,'preflight')
 
     def test_legacy_studio_and_transaction_guards(self):
@@ -77,18 +122,29 @@ class Control(unittest.TestCase):
         def old_studio(op):
             calls.append(op)
             return {'ready':True} if op=='readiness' else {'ready':False,'error':'不支持的内部请求'}
-        self.probe({'policy_enabled':False},studio=old_studio)
+        self.probe({'policy_enabled':False},studio=old_studio,hardware=False)
         self.assertEqual(calls,['software-readiness','readiness'])
         def locked(op):
             self.assertEqual(op,'software-readiness')
             return {'ready':False,'error':'其他更新正在进行'}
-        with self.assertRaisesRegex(UpdateError,'其他更新'): self.probe({'policy_enabled':False},studio=locked)
-        with self.assertRaisesRegex(UpdateError,'512 MiB'): self.probe({'policy_enabled':False},free=1)
+        with self.assertRaisesRegex(UpdateError,'其他更新'): self.probe({'policy_enabled':False},studio=locked,hardware=False)
+        with self.assertRaisesRegex(UpdateError,'512 MiB'): self.probe(self.snapshot(),free=1)
+
+    def test_catalog_uses_the_single_owned_repository_source(self):
+        self.assertEqual(REPOSITORY,'JohnnieLX/runx-microduck')
+        self.assertEqual(release_url('2026.10.27'),
+            'https://github.com/JohnnieLX/runx-microduck/releases/download/'
+            'microduck-software-v2026.10.27/2026.10.27.software-update.tar')
+        old={'tag_name':'microduck-software-v2026.10.27','draft':False,'prerelease':False,
+             'assets':[{'name':'2026.10.27.software-update.tar','size':2000,
+             'browser_download_url':'https://github.com/fanhao375/microduck-replica/releases/download/'
+                 'microduck-software-v2026.10.27/2026.10.27.software-update.tar'}]}
+        with self.assertRaises(UpdateError): choose_release([old])
 
     def test_catalog_only_formal_fixed_repo_assets(self):
         release={'tag_name':'microduck-software-v2026.10.27','draft':False,'prerelease':False,
             'body':'local speech','assets':[{'name':'2026.10.27.software-update.tar','size':2000,
-            'browser_download_url':'https://github.com/fanhao375/microduck-replica/releases/download/microduck-software-v2026.10.27/2026.10.27.software-update.tar'}]}
+            'browser_download_url':release_url('2026.10.27')}]}
         self.assertEqual(choose_release([release])['version'],'2026.10.27')
         for field,value in (('draft',True),('prerelease',True),('tag_name','image-v2026.10.27')):
             wrong=copy.deepcopy(release); wrong[field]=value
@@ -118,9 +174,9 @@ class Control(unittest.TestCase):
     def test_model_retakes_control_after_validation_and_operator_can_retry(self):
         import io
         with tempfile.TemporaryDirectory() as tmp:
-            bus = {'policy_enabled': False}
+            bus = self.snapshot()
             engine = Engine()
-            controller = self.make(tmp, engine, lambda: self.probe(bus))
+            controller = self.make(tmp, engine, lambda: self.probe(bus,hardware=False))
             controller.upload(io.BytesIO(test_packages.Packages().outer()))
             self.assertTrue(self.finish(controller)['ready'])
             bus['policy_enabled'] = True
@@ -159,7 +215,8 @@ class Control(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             import io
             controller=self.make(tmp); controller.upload(io.BytesIO(test_packages.Packages().outer())); self.finish(controller)
-            (Path(tmp)/'cache'/'2026.10.27'/'2026.10.27.tar.gz').write_bytes(b'tampered')
+            staged=json.loads((Path(tmp)/'staged.json').read_text())
+            (Path(tmp)/'cache'/staged['directory']/'2026.10.27.tar.gz').write_bytes(b'tampered')
             controller.start('install'); view=self.finish(controller)
             self.assertEqual(view['job']['phase'],'failed')
             self.assertFalse(view['ready'])
@@ -252,7 +309,7 @@ class Control(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base={'id':42,'tag_name':'microduck-software-v2026.10.27','draft':False,'prerelease':False,'assets':[]}
             detail={**base,'assets':[{'name':'2026.10.27.software-update.tar','size':100,
-                'browser_download_url':'https://github.com/fanhao375/microduck-replica/releases/download/microduck-software-v2026.10.27/2026.10.27.software-update.tar'}]}
+                'browser_download_url':release_url('2026.10.27')}]}
             calls=[]
             def download(url,output,maximum):
                 calls.append(url);output.write(json.dumps(detail if url.endswith('/42') else [base]).encode())
@@ -264,11 +321,10 @@ class Control(unittest.TestCase):
 
     @staticmethod
     def stable_release(version='2026.10.27', size=10240):
-        tag=f'microduck-software-v{version}'
+        tag=release_tag(version)
         name=f'{version}.software-update.tar'
         return {'tag_name':tag, 'draft':False, 'prerelease':False, 'body':'release notes',
-                'assets':[{'name':name, 'size':size, 'browser_download_url':
-                           f'https://github.com/fanhao375/microduck-replica/releases/download/{tag}/{name}'}]}
+                'assets':[{'name':name, 'size':size, 'browser_download_url':asset_url(tag,name)}]}
 
     def online_controller(self, tmp, *, engine=None, preflight=lambda:None, release=None, data=None, catalog=None):
         data=test_packages.Packages().outer() if data is None else data
@@ -571,5 +627,81 @@ class Control(unittest.TestCase):
             result=self.finish(controller)
             self.assertEqual(result['job']['phase'],'completed')
             self.assertEqual(result['job']['result']['to'],'2026.10.26')
+
+    def test_failed_stage_keeps_the_previous_downloaded_package(self):
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            controller=self.make(tmp)
+            controller.upload(io.BytesIO(test_packages.Packages().outer()))
+            self.finish(controller)
+            before=json.loads((Path(tmp)/'staged.json').read_text())
+            before_dir=Path(tmp)/'cache'/before['directory']
+            self.assertTrue(before_dir.is_dir())
+            with self.assertRaises(UpdateError):
+                controller.upload(io.BytesIO(b'not a package'))
+            after=json.loads((Path(tmp)/'staged.json').read_text())
+            self.assertEqual(after['directory'],before['directory'])
+            self.assertEqual(after['fingerprint'],before['fingerprint'])
+            self.assertTrue(before_dir.is_dir())
+
+    def test_rollback_without_previous_versions_is_a_validation_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine=Engine(); controller=self.make(tmp,engine)
+            with self.assertRaises(UpdateError) as error: controller.start('rollback')
+            self.assertEqual(error.exception.code,'validation')
+            self.assertIn('没有可回滚',str(error.exception))
+            self.assertFalse(any(m=='update.rollback' for m,_ in engine.calls))
+            self.assertFalse(controller.busy)
+
+    def test_recover_backs_off_and_stops_polling_at_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class NeverIdle(Engine):
+                def call(self,method,params=None,progress=None):
+                    if method=='update.status':
+                        self.calls.append((method,params))
+                        return [{'component':'software','installed':'2026.10.26','phase':'health_gate'}]
+                    return super().call(method,params,progress)
+            atomic_json(Path(tmp)/'job.json',{'id':'stuck','operation':'install','phase':'health_gate',
+                        'started_at':int(time.time()),'version':'2026.10.27',
+                        'dispatch':{'at':int(time.time()),'from':'2026.10.26','to':'2026.10.27','before':None}})
+            engine=NeverIdle()
+            controller=Controller(Path(tmp),engine,preflight=lambda:None,catalog=lambda:[],
+                                  recover_timeout=.12,recover_initial=.01,recover_max=.04)
+            for _ in range(50):
+                if controller.view()['job'].get('phase')=='recovering': break
+                time.sleep(.01)
+            view=controller.view()
+            self.assertEqual(view['job']['phase'],'recovering')
+            self.assertTrue(view['busy'])
+            self.assertTrue(controller.marker.exists())
+            if os.name=='posix':
+                self.assertIsNotNone(controller.motion_descriptor)
+                self.assertTrue(controller.gate_active)
+                controller.leave_motion_gate()
+                controller.lock.release()
+
+    @unittest.skipUnless(os.name=='posix','Linux advisory lock contract')
+    def test_recover_polling_uses_capped_exponential_backoff(self):
+        class EventuallyIdle(Engine):
+            def __init__(self): super().__init__(); self.statuses=iter(['health_gate','health_gate','health_gate','idle'])
+            def call(self,method,params=None,progress=None):
+                if method=='update.status':
+                    self.calls.append((method,params))
+                    phase=next(self.statuses,'idle')
+                    return [{'component':'software','installed':'2026.10.26','phase':phase}]
+                return super().call(method,params,progress)
+        with tempfile.TemporaryDirectory() as tmp:
+            sleeps=[]; clock=[0.0]
+            def sleep(delay): sleeps.append(delay); clock[0]+=delay
+            controller=Controller(Path(tmp),EventuallyIdle(),preflight=lambda:None,catalog=lambda:[],recover_initial=.01,recover_max=.04)
+            controller.job={'id':'poll','operation':'install','phase':'health_gate','started_at':int(time.time()),
+                            'version':'2026.10.27','dispatch':{'at':int(time.time())-1,'from':'2026.10.26',
+                            'to':'2026.10.27','before':None}}
+            controller.lock.acquire()
+            with mock.patch('control.time.sleep',side_effect=sleep), mock.patch('control.time.monotonic',side_effect=lambda:clock[0]):
+                controller.recover(timeout=10)
+            self.assertEqual(sleeps,[.01,.02,.04])
+            self.assertEqual(controller.view()['job']['phase'],'interrupted')
+            self.assertFalse(controller.marker.exists())
 
 if __name__=='__main__': unittest.main()

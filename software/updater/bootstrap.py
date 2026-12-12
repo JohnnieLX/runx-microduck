@@ -353,10 +353,11 @@ def bootstrap(root,package,public_key,engine,engine_command=None,offline=False):
             # recorder/servo command can begin between readiness and the first swap.
             if (root/'var/lib/microduck-studio/servo-session.json').exists() or (root/'home/radxa/studio-dev/state/servo-session.json').exists():
                 raise ValueError('close the servo session before bootstrapping')
-            from control import Engine,require_model_idle,json_socket,atomic_json
+            from control import Engine,require_model_idle,json_socket,atomic_json,check_hardware
             from health import identities
             robot=Engine('/run/robotd.sock')
             require_model_idle(robot)
+            check_hardware(robot)
             # Runx: 我们的 duck-echo 自带远端对话链路，bootstrap 前必须先停掉监听与音乐律动。
             audio=json_socket('/run/duck-echo/control.sock',{'method':'status'})
             if audio.get('ok') is not True or any(audio.get('status',{}).get(key) is not False for key in ('listening','music')):
@@ -365,6 +366,7 @@ def bootstrap(root,package,public_key,engine,engine_command=None,offline=False):
             stopped=True
             subprocess.run(['systemctl','stop','microduck-studio','duck-echo'],check=True)
             require_model_idle(robot)
+            check_hardware(robot)
             legacy=root/'home/radxa/studio-dev/state'; destination=root/'var/lib/microduck-studio'
             if legacy.is_dir():
                 import pwd

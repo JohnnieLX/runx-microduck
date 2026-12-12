@@ -20,6 +20,9 @@ DEFAULT_CONFIG={
     'studio_socket':'/run/microduck-studio/update.sock',
     'audio_socket':'/run/duck-echo/control.sock',
     'marker':'/run/microduck-updater/installing',
+    # Conservative two-snapshot battery/joint/HOME gate.  Operators may set
+    # this to false only on a bench unit where robotd cannot report battery.
+    'hardware_preflight':True,
     'allow_users':['radxa'], 'group':'radxa',
 }
 

@@ -1,6 +1,7 @@
 """Independent, bounded update coordinator. updaterd alone verifies and swaps releases."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -14,11 +15,17 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 from package import MAX_OUTER, unpack_outer, valid_version
+from repository import CATALOG, PREFIX, REPOSITORY, asset_name, asset_url
 
-REPOSITORY='JohnnieLX/runx-microduck'
-PREFIX='microduck-software-v'
-CATALOG=f'https://api.github.com/repos/{REPOSITORY}/releases?per_page=100'
 CHECK_INTERVAL=6*60*60
+RECOVER_TIMEOUT=90
+RECOVER_INITIAL=.25
+RECOVER_MAX=2
+MIN_BATTERY_VOLTS=7.0
+MIN_BATTERY_PERCENT=25
+MAX_JOINT_AGE_MS=250
+MAX_JOINT_SPEED=.08
+MAX_JOINT_MOVE=.02
 MUTATIONS={'validate','install','rollback'}
 TERMINAL={'completed','rolled_back','failed','waiting_validation','interrupted'}
 
@@ -103,6 +110,80 @@ def require_model_idle(robot):
         return
     raise UpdateError('preflight', unknown)
 
+def numeric(value):
+    return type(value) in (int,float) and math.isfinite(value)
+
+def _joint_rows(snapshot):
+    native=snapshot.get('native')
+    rows=native.get('joints') if isinstance(native,dict) else None
+    if not isinstance(rows,list): return []
+    return [row for row in rows if isinstance(row,dict)]
+
+def check_hardware_snapshot(bus,previous,health):
+    """Conservative, independent hardware gate for a software update.
+
+    Two snapshots must show the same stationary fifteen joints.  Policy must be
+    off and the robot must be in normal motion/control; a torque-on posture also
+    has to report that HOME is still valid.  These checks do not trust Studio's
+    readiness answer because an old Studio may implement a weaker rule.
+    """
+    if not isinstance(bus,dict) or not isinstance(previous,dict):
+        raise UpdateError('preflight','无法确认主程序状态')
+    for snapshot in (bus,previous):
+        if snapshot.get('mode')!='motion' or snapshot.get('phase')!='control':
+            raise UpdateError('preflight','请回到运动控制状态、完成 HOME，并等待主程序进入控制阶段')
+        if snapshot.get('policy_enabled') is not False:
+            raise UpdateError('preflight','运动模型正在接管，请退出模型后重新验证')
+        if 'policy_motion_enabled' in snapshot and snapshot['policy_motion_enabled'] is not False:
+            raise UpdateError('preflight','运动模型正在接管，请退出模型后重新验证')
+        if snapshot.get('fresh_sample') is not True or snapshot.get('all_joints_fresh') is not True:
+            raise UpdateError('preflight','关节反馈尚未全部恢复新鲜，请稍后重试')
+        if snapshot.get('home_recovery') is True:
+            raise UpdateError('preflight','正在回 HOME，请等待动作结束后重试')
+        if snapshot.get('torque_off_pending') is True:
+            raise UpdateError('preflight','正在卸力，请等待动作结束后重试')
+        native=snapshot.get('native')
+        torque=native.get('torque_state_confirmed') if isinstance(native,dict) else None
+        if torque not in (True,False):
+            raise UpdateError('preflight','无法确认关节扭矩状态，请稍后重试')
+        if torque is True and snapshot.get('homed') is not True:
+            raise UpdateError('preflight','正在回站姿，请等待 HOME 完成且停稳后重试')
+    rows=_joint_rows(bus); old_rows=_joint_rows(previous)
+    if len(rows)!=15 or len(old_rows)!=15:
+        raise UpdateError('preflight','缺少十五个关节的实时反馈')
+    old={row.get('id'):row for row in old_rows if isinstance(row.get('id'),int) and not isinstance(row.get('id'),bool)}
+    if len(old)!=15 or len({row.get('id') for row in rows})!=15:
+        raise UpdateError('preflight','关节反馈不完整')
+    if any(not isinstance(row.get('id'),int) or isinstance(row.get('id'),bool) for row in rows):
+        raise UpdateError('preflight','关节反馈不完整')
+    for row in rows:
+        before=old.get(row.get('id'))
+        if before is None:
+            raise UpdateError('preflight','关节反馈不完整')
+        for sample in (row,before):
+            age=sample.get('sample_age_ms'); speed=sample.get('velocity_rad_s'); position=sample.get('position_rad')
+            if (sample.get('feedback_fresh') is not True or not numeric(age) or age>MAX_JOINT_AGE_MS
+                    or not numeric(speed) or abs(speed)>MAX_JOINT_SPEED or not numeric(position)):
+                raise UpdateError('preflight','关节尚未停稳或反馈过期，请稍后重试')
+        if abs(row['position_rad']-before['position_rad'])>MAX_JOINT_MOVE:
+            raise UpdateError('preflight','检测到关节实际运动，请等待停稳后重试')
+    battery=health.get('battery') if isinstance(health,dict) else None
+    if (not isinstance(battery,dict) or not numeric(battery.get('volts'))
+            or battery['volts']<MIN_BATTERY_VOLTS
+            or not numeric(battery.get('percent')) or battery['percent']<MIN_BATTERY_PERCENT):
+        raise UpdateError('preflight','电量不足或无法确认供电，请充电后重试')
+
+def check_hardware(robot,config=None):
+    if isinstance(config,dict) and config.get('hardware_preflight',True) is False: return
+    try:
+        previous=robot.call('robot.busStatus')
+        time.sleep(.3)
+        bus=robot.call('robot.busStatus')
+        health=robot.call('robot.health')
+    except (OSError,ValueError,UpdateError,TypeError,AttributeError,KeyError) as error:
+        raise UpdateError('preflight','暂时无法确认硬件安全状态，请等主程序恢复后重新验证') from error
+    check_hardware_snapshot(bus,previous,health)
+
 def preflight(config):
     # The installing marker already prevents new Studio and voice actions.
     studio = json_socket(config['studio_socket'], {'op':'software-readiness'})
@@ -111,7 +192,9 @@ def preflight(config):
         studio = json_socket(config['studio_socket'], {'op':'readiness'})
     if studio.get('ready') is not True:
         raise UpdateError('preflight', studio.get('error','网页控制服务尚未就绪'))
-    require_model_idle(Engine(config['robot_socket']))
+    robot=Engine(config['robot_socket'])
+    require_model_idle(robot)
+    check_hardware(robot,config)
     if shutil.disk_usage(config['state_dir']).free<512*1024*1024:
         raise UpdateError('preflight','可用磁盘空间不足 512 MiB')
     from health import identities
@@ -137,10 +220,10 @@ def choose_release(releases):
         version=stable_tag(release)
         if version is None: continue
         tag=release['tag_name']
-        name=f'{version}.software-update.tar'
+        name=asset_name(version)
         assets=[asset for asset in release.get('assets',[]) if asset.get('name')==name]
         if len(assets)!=1: continue
-        asset=assets[0]; url=f'https://github.com/{REPOSITORY}/releases/download/{tag}/{name}'
+        asset=assets[0]; url=asset_url(tag,name)
         if asset.get('browser_download_url')!=url or type(asset.get('size')) is not int or not 0<asset['size']<=MAX_OUTER:
             raise UpdateError('network','软件发布包地址或大小不符合固定发布规则')
         choices.append({'version':version,'url':url,'size':asset['size'],'changelog':str(release.get('body') or '')[:8000]})
@@ -180,12 +263,15 @@ def fetch(url,destination,maximum,loopback=False):
     return received
 
 class Controller:
-    def __init__(self,state_dir,engine=None,preflight=None,catalog=None,marker=None,fetcher=fetch):
+    def __init__(self,state_dir,engine=None,preflight=None,catalog=None,marker=None,fetcher=fetch,
+            recover_timeout=RECOVER_TIMEOUT,recover_initial=RECOVER_INITIAL,recover_max=RECOVER_MAX):
         self.root=Path(state_dir); self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.engine=engine or Engine(); self.preflight=preflight or (lambda:None); self.catalog=catalog or self.remote_catalog
         self.fetcher=fetcher; self.previous_versions=[]
         self.marker=Path(marker) if marker else self.root/'installing'
         self.motion_descriptor=None
+        self.recover_timeout=recover_timeout; self.recover_initial=recover_initial; self.recover_max=recover_max
+        self.recovery_pending=False; self.gate_active=False
         self.marker.parent.mkdir(parents=True,exist_ok=True,mode=0o755)
         descriptor=os.open(self.marker.parent/'motion.lock',os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o644)
         os.close(descriptor)
@@ -304,11 +390,16 @@ class Controller:
             raise UpdateError('busy','另一项更新任务正在进行')
         started=False
         try:
+            # refresh() takes refresh_lock before state_lock; never call it while
+            # holding state_lock or a status request could deadlock the two.
+            if operation=='rollback': self.refresh()
             with self.state_lock:
                 if operation=='check_auto' and self.catalog_fresh():
                     return self.view()
                 if operation=='online': self.require_online(version)
                 if operation=='install' and not self.ready: raise UpdateError('validation','请先让升级引擎完成软件包验证')
+                if operation=='rollback' and not self.previous_versions:
+                    raise UpdateError('validation','没有可回滚的历史版本')
                 if operation!='check_auto':
                     self.job={'id':uuid.uuid4().hex,'operation':operation,'phase':'queued','started_at':time.time(),'error':None}
                     if version: self.job['version']=version
@@ -328,27 +419,56 @@ class Controller:
         self.busy=True; self.ready=False
         self.job={'id':uuid.uuid4().hex,'operation':'upload','phase':'uploading','started_at':time.time(),'error':None}; self.save()
         try: self.stage(source)
-        except Exception:
-            self.save(phase='failed',error='更新包格式无效'); self.busy=False; self.lock.release(); raise
+        except Exception as error:
+            self.save(phase='failed',error='更新包格式无效'); self.busy=False; self.lock.release()
+            if isinstance(error,UpdateError): raise
+            raise UpdateError('validation','更新包格式无效') from error
         threading.Thread(target=self.run,args=('validate',),daemon=True).start()
         return self.view()
 
     def stage(self,source,expected_version=None):
         cache=self.root/'cache'; cache.mkdir(exist_ok=True,mode=0o700)
-        # Bound storage to two prior cached packages plus the in-flight envelope.
-        for old in sorted(cache.iterdir(),key=lambda path:path.stat().st_mtime)[:-2]:
-            if old.is_dir() and not old.is_symlink(): shutil.rmtree(old)
         temporary=cache/('.incoming-'+uuid.uuid4().hex)
-        manifest=unpack_outer(source,temporary)
-        if expected_version is not None and manifest['version']!=expected_version:
-            shutil.rmtree(temporary)
-            raise UpdateError('validation','下载包的清单版本与选定的正式版不一致')
-        target=cache/manifest['version']
-        if target.exists(): shutil.rmtree(target)
-        temporary.rename(target)
-        self.staged={**manifest,'fingerprint':self.fingerprint(target)}
-        atomic_json(self.root/'staged.json',self.staged); self.ready=False
+        try:
+            manifest=unpack_outer(source,temporary)
+            if expected_version is not None and manifest['version']!=expected_version:
+                raise UpdateError('validation','下载包的清单版本与选定的正式版不一致')
+            # Unpack and hash into a private directory first.  The staged.json
+            # pointer is the only atomic commit point, so a failed replacement
+            # never removes the package that was already available.
+            target=cache/f"{manifest['version']}-{uuid.uuid4().hex}"
+            temporary.rename(target)
+            staged={**manifest,'directory':target.name,'fingerprint':self.fingerprint(target)}
+        except BaseException:
+            if temporary.exists(): shutil.rmtree(temporary,ignore_errors=True)
+            raise
+        atomic_json(self.root/'staged.json',staged)
+        self.staged=staged; self.ready=False
+        self.prune_cache(target)
         self.save(phase='downloaded',version=manifest['version'])
+
+    def prune_cache(self,keep):
+        # Keep the just-committed package plus at most two older packages.  A
+        # crashed `.incoming-*` directory is never a valid staged package.
+        cache=self.root/'cache'
+        others=[]
+        for path in cache.iterdir():
+            if path==keep or path.is_symlink() or not path.is_dir(): continue
+            if path.name.startswith('.incoming-'): shutil.rmtree(path,ignore_errors=True); continue
+            others.append(path)
+        for old in sorted(others,key=lambda path:path.stat().st_mtime,reverse=True)[2:]:
+            shutil.rmtree(old,ignore_errors=True)
+
+    def staged_directory(self):
+        if not self.staged or not valid_version(self.staged.get('version')): raise UpdateError('validation','请先下载或上传软件包')
+        name=self.staged.get('directory') or self.staged['version']
+        if not isinstance(name,str) or not name or Path(name).name!=name or name in {'.','..'}:
+            raise UpdateError('cache','缓存路径不正确，请重新下载或上传')
+        cache=self.root/'cache'
+        directory=cache/name
+        if directory.parent!=cache or directory.is_symlink():
+            raise UpdateError('cache','缓存路径不正确，请重新下载或上传')
+        return directory
 
     def fingerprint(self,path):
         entries=sorted(path.iterdir())
@@ -362,8 +482,7 @@ class Controller:
         return digest.hexdigest()
 
     def validate(self,apply=False):
-        if not self.staged or not valid_version(self.staged.get('version')): raise UpdateError('validation','请先下载或上传软件包')
-        directory=self.root/'cache'/self.staged['version']
+        directory=self.staged_directory()
         if self.fingerprint(directory)!=self.staged['fingerprint']:
             self.ready=False; raise UpdateError('cache','缓存校验值发生变化，请重新下载或上传')
         self.ready=False
@@ -437,6 +556,12 @@ class Controller:
         self.marker.write_text(self.job['id'])
         self.marker.chmod(0o644)
         self.enter_motion_gate()
+        self.gate_active=True
+
+    def release_gate(self):
+        self.leave_motion_gate()
+        self.marker.unlink(missing_ok=True)
+        self.gate_active=False
 
     def download(self):
         if not self.candidate: raise UpdateError('validation','请先检查更新')
@@ -469,6 +594,7 @@ class Controller:
             elif operation in {'validate','install'}: self.validate(apply=operation=='install')
             elif operation=='rollback':
                 self.refresh()
+                if not self.previous_versions: raise UpdateError('validation','没有可回滚的历史版本')
                 self.save(phase='preflight'); self.preflight()
                 self.mark_dispatch(None)
                 result=self.engine.call('update.rollback',{'component':'software'},self.progress)
@@ -488,37 +614,58 @@ class Controller:
             elif operation!='check_auto':
                 self.save(phase='failed',error='更新服务未完成操作；请检查服务和网络后重试',code='service')
         finally:
+            # If the engine never reached a terminal state, keep the installing
+            # marker, the exclusive motion lease and the controller lock.  A new
+            # update must not start until an operator/restart has reconciled it.
+            hold=self.gate_active and self.recovery_pending
             try:
-                if operation not in {'check','check_auto'}: self.refresh()
-                self.leave_motion_gate()
-                self.marker.unlink(missing_ok=True)
+                if not hold and operation not in {'check','check_auto'}: self.refresh()
             finally:
-                with self.state_lock:
-                    self.dispatched=False; self.catalog_checking=False; self.busy=False
-                self.lock.release()
+                self.dispatched=False; self.catalog_checking=False
+                if hold:
+                    self.busy=True
+                else:
+                    self.release_gate()
+                    with self.state_lock: self.busy=False
+                    self.lock.release()
 
-    def recover(self,release=True):
+    def recover(self,release=True,timeout=None):
         # A controller crash cannot cancel updaterd. Reconcile only the engine's
         # durable attempt; never repeat an apply or infer completion by version.
+        timeout=self.recover_timeout if timeout is None else timeout
+        deadline=None if timeout is None else time.monotonic()+timeout
+        delay=max(.01,self.recover_initial)
+        self.recovery_pending=True
         try:
             if self.job.get('operation')=='check':
                 self.save(phase='interrupted',error='上次检查中断，请重新检查更新')
+                self.recovery_pending=False
                 return
             if self.job.get('operation')=='online' and 'dispatch' not in self.job:
                 self.save(phase='interrupted',error='更新在提交安装前中断，请重新检查更新')
+                self.recovery_pending=False
                 return
             self.marker.parent.mkdir(parents=True,exist_ok=True,mode=0o755)
             self.marker.write_text(self.job['id']);self.marker.chmod(0o644)
             self.enter_motion_gate(timeout=None)
+            self.gate_active=True
             while True:
                 self.refresh(); state=self.engine_status
                 if state and state.get('phase')=='idle':
                     self.reconcile(state.get('last_attempt'))
+                    self.recovery_pending=False
                     return
-                time.sleep(1)
+                if deadline is not None and time.monotonic()>=deadline:
+                    self.save(phase='recovering',
+                        error='等待升级引擎终态超时；已保持安装标记和运动锁，请重启更新服务后再核对结果')
+                    return
+                time.sleep(delay)
+                # Cap the growth at recover_max without ever shrinking a
+                # misconfigured initial delay.
+                delay=min(delay*2,max(self.recover_max,delay))
         finally:
-            if release:
-                self.leave_motion_gate();self.marker.unlink(missing_ok=True);self.busy=False;self.lock.release()
+            if release and not self.recovery_pending:
+                self.release_gate();self.busy=False;self.lock.release()
 
     def matches_dispatch(self,attempt):
         dispatch=self.job.get('dispatch')
