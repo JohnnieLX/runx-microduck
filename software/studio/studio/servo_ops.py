@@ -31,7 +31,7 @@ import threading
 import time
 
 from .bus import feetech
-from .servo import IDS, Refused  # noqa: F401 —— Refused 放在 servo.py（会话的 op_begin 也要抛它），这里照旧导出
+from .servo import IDS, PREASSIGN_LO, PREASSIGN_HI, Refused  # noqa: F401 —— Refused 放在 servo.py（会话的 op_begin 也要抛它），这里照旧导出  # studio-feature:preassign:import
 
 CALIB_TOLERANCE = 2      # 校准后读数离目标多少步算到位
 DROOP_TOLERANCE = 3      # 关扭矩那几毫秒关节垂了多少步以内就不补偿
@@ -1261,6 +1261,53 @@ class ServoOps:
         self.log(f"#{sid} 重启 0x08（先关了扭矩，约 0.8 s 后回来）", "寄存器")
         return {}
 
+    # studio-feature:servo-ident:helper
+    def _ident(self):
+        w = getattr(self.s, "ident", None)
+        if w is None:
+            raise Refused("舵机总线没打开：一键标注要先接管总线")
+        return w
+
+    # studio-feature:preassign:relabel2
+    def relabel(self, src, dst):
+        """装配后重标：把预分配号 src（101–199）改成标准关节号 dst。
+
+        三道校验：源必须是预分配号、目标必须是 15 个标准号之一、目标号现在必须空着。
+        写完回读 0x05 并确认旧号失联，失败就把原因抛给页面。"""
+        self.guard()
+        src, dst = int(src), int(dst)
+        if not PREASSIGN_LO <= src <= PREASSIGN_HI:
+            raise Refused(f"源号 {src} 不在预分配号段 {PREASSIGN_LO}–{PREASSIGN_HI}")
+        if dst not in IDS:
+            raise Refused(f"目标 {dst} 不是标准关节号（只能改成 {IDS}）")
+        if self.bus.ping(dst) is not None:
+            raise Refused(f"ID {dst} 上已经有舵机在应答，先把原来那颗挪走")
+        if self.bus.ping(src) is None:
+            raise Refused(f"ID {src} 现在不在总线上（线松了？）")
+        ok = self.bus.set_id(src, dst)
+        if not ok:
+            raise Refused(f"改成 {dst} 之后 ping 不通：可能这颗不接受写 ID，先用「导出寄存器」看 0x05")
+        try:
+            got = self.bus.read_u8(dst, 5)
+        except feetech.BusError as e:
+            raise Refused(f"新 ID {dst} ping 得通但读 0x05 失败：{e}")
+        if got != dst:
+            raise Refused(f"0x05 回读 {got}，要的是 {dst}")
+        if self.bus.ping(src) is not None:
+            raise Refused(f"旧号 {src} 还在应答：总线上可能还有一颗同号的")
+        self.s.drop_extra(src)
+        # 一键标注的映射也要跟着改号，否则 servo-id-map.json 还指着已经不存在的 1xx
+        ident = getattr(self.s, "ident", None)
+        if ident is not None:
+            hit = [j for j, v in ident.map.items() if v.get("id") == src]
+            for j in hit:
+                ident.map[j]["id"] = dst
+                ident.map[j]["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            if hit:
+                ident.save_map()
+        self.log(f"装配后重标：{src} → {dst}（回读 0x05 = {dst}，旧号已失联）", "校准")
+        return {"src": src, "dst": dst, "ok": True}
+
     def set_id(self, old, new):
         self.guard()
         old, new = int(old), int(new)
@@ -1357,6 +1404,28 @@ class ServoOps:
             return self.scan(parse_ids(args.get("ids") or "20-24,30-34,10-14"))
         if op == "scan_all":
             return self.scan(list(range(0, 254)))
+        # studio-feature:servo-ident:dispatch
+        if op == "ident_start":
+            return self._ident().start(args.get("ids"))
+        if op == "ident_nudge":
+            return self._ident().nudge()
+        if op == "ident_confirm":
+            return self._ident().confirm(args.get("joint"), args.get("id"), bool(args.get("replace")))
+        if op == "ident_skip":
+            return self._ident().skip()
+        if op == "ident_undo":
+            return self._ident().undo()
+        # studio-feature:servo-ident:write-ids
+        if op == "ident_write_ids":
+            return self._ident().write_mapped_ids()
+        if op == "ident_stop":
+            return self._ident().stop()
+        # studio-feature:preassign:dispatch
+        if op == "relabel":
+            return self.relabel(args["src"], args["dst"])
+        if op == "rescan_pre":
+            self.s.rescan_preassigned()
+            return {"preassigned": list(self.s.extra)}
         if op == "find":
             return self.find()
         if op == "dump":

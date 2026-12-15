@@ -17,7 +17,7 @@ export function UpdateNotice({api}){
   useEffect(()=>{
     const controller=new AbortController();
     const {signal}=controller;
-    const read=(body,timeout=10000)=>api('/api/updates',body,timeout,signal);
+    const read=(body,timeout=30000)=>api('/api/updates',body,timeout,signal);
     const pause=ms=>new Promise(resolve=>{
       function done(){clearTimeout(timer);signal.removeEventListener('abort',done);resolve();}
       const timer=setTimeout(done,ms);
@@ -38,7 +38,7 @@ export function UpdateSettings({api,csrf}){
   async function refresh(){
     if(loading.current||submitting.current)return;
     const started=revision.current;loading.current=true;
-    try{const result=await api('/api/updates');if(!mounted.current||started!==revision.current)return;
+    try{const result=await api('/api/updates',undefined,30000);if(!mounted.current||started!==revision.current)return;
       if(!result.ok){setReadError(result.error||'暂时无法读取更新状态');setReconnecting(!result.error);return;}
       setData(result);setReadError('');setReconnecting(false);
       if(result.available&&!checkedOnEntry.current){

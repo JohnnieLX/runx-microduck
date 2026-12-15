@@ -46,6 +46,8 @@ class Updates:
         self.native_task=None
         self.native_gate=asyncio.Lock()
         self.native_error=None
+        self.native_probe_gate=asyncio.Lock()
+        self.native_probe_task=None
 
     def motion_locked(self):
         if os.name != 'posix':
@@ -70,10 +72,25 @@ class Updates:
         if not helper.available(): return False,'unavailable',None
         return helper.robotd_update(by,action,**kwargs)
 
-    async def native_status(self):
+    async def _native_probe(self):
+        try: return await asyncio.to_thread(self.native_call,'Studio','status',timeout=10)
+        except Exception: return False,'unavailable',None
+
+    async def native_probe(self, *, fresh=False):
+        """同一时刻只跑一次小助手查询，轮询的人共用这一次结果（板上一次要 3–5 秒）。"""
+        async with self.native_probe_gate:
+            task=self.native_probe_task
+            if fresh and task is not None and not task.done():
+                await asyncio.shield(task)   # fresh 用在操作之后：等上一次查完，再重新问一遍
+                task=self.native_probe_task
+            if task is None or task.done():
+                task=self.native_probe_task=asyncio.ensure_future(self._native_probe())
+        # shield：页面超时断开时，正在跑的那次查询不跟着被取消，结果照样存下来给共用它的人。
+        return await asyncio.shield(task)
+
+    async def native_status(self, *, fresh=False):
         persisted=self.native_state()
-        try: ok,code,detail=await asyncio.to_thread(self.native_call,'Studio','status',timeout=10)
-        except Exception: ok,code,detail=False,'unavailable',None
+        ok,code,detail=await self.native_probe(fresh=fresh)
         fields=('active','phase','transaction_id','available','installed_sha256','target_sha256','running_verified','mode','reason',
                 'bundle_schema','bundle_current','components','restorable','direct_upgrade')
         value={key:detail[key] for key in fields if isinstance(detail,dict) and key in detail} if ok else dict(persisted)
@@ -122,7 +139,7 @@ class Updates:
                 raise UpdateError('busy','网页 / 语音更新任务尚未结束',409)
             self.native_error=None
             self.native_task=asyncio.create_task(run())
-        return {'ok':True,'native':await self.native_status()}
+        return {'ok':True,'native':await self.native_status(fresh=True)}
 
     async def connect(self):
         from .rpc import open_conn

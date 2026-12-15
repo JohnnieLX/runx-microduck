@@ -15,7 +15,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 from package import MAX_OUTER, unpack_outer, valid_version
 
-REPOSITORY='fanhao375/microduck-replica'
+REPOSITORY='JohnnieLX/runx-microduck'
 PREFIX='microduck-software-v'
 CATALOG=f'https://api.github.com/repos/{REPOSITORY}/releases?per_page=100'
 CHECK_INTERVAL=6*60*60
